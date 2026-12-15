@@ -16,6 +16,8 @@ Follow the song you’re listening to and save Japanese words you want to learn.
 
 ## Build and run
 
+For a portable Windows x64 build, download `UtaSync-windows-x64.zip` from the repository's Releases page, extract it, and run `MediaPresence.exe`. Releases in a private repository are available only to people with access to that repository.
+
 Use Windows with Rust’s MSVC toolchain, Visual Studio C++ Build Tools, and a Windows SDK. For release builds, install a Windows SDK that includes `fxc.exe`. [GPUI’s Windows setup guide](https://gpui.rs/docs/platforms/windows/)
 
 Run the development build from the checkout directory.
@@ -39,6 +41,8 @@ Settings, imported lyrics, the lyrics cache, and saved study entries are kept in
 ## Development and roadmap
 
 Run `cargo test --locked` to run the Rust test suite. If you report a playback or timing issue, include your Windows version, the media player or browser, and the steps to reproduce it.
+
+GitHub Actions tests and builds the Windows app on pushes and pull requests. To publish a release, push a version tag such as `v0.1.0`; the workflow uploads a portable ZIP and its SHA-256 checksum to the corresponding GitHub release.
 
 The study list is available locally. Yomitan lookup and Anki export are planned. See the [development plan](PLAN.md) and [design notes](DESIGN.md) for details.
 
