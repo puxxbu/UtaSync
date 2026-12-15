@@ -5,6 +5,11 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::providers::{
+    KugouProvider, LrclibProvider, LyricsProvider, NetEaseProvider, NormalizedQuery,
+    PetitLyricsProvider, TrackQuery,
+};
+
 const MAX_CACHE_ENTRIES: usize = 250;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,17 +121,6 @@ impl LyricsCache {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Record {
-    track_name: String,
-    artist_name: String,
-    duration: Option<f64>,
-    instrumental: bool,
-    synced_lyrics: Option<String>,
-    plain_lyrics: Option<String>,
-}
-
 fn timestamp(value: &str) -> Option<i64> {
     let (minutes, seconds) = value.split_once(':')?;
     let minutes: i64 = minutes.parse().ok()?;
@@ -135,6 +129,97 @@ fn timestamp(value: &str) -> Option<i64> {
         return None;
     }
     Some(minutes.checked_mul(60_000)? + (seconds * 1000.0).round() as i64)
+}
+
+/// Validates that raw LRC text contains at least one standard `[mm:ss.xx]` / `[mm:ss.xxx]` timestamp.
+pub fn has_valid_lrc_timestamps(input: &str) -> bool {
+    let input = input.trim_start_matches('\u{feff}');
+    input.lines().any(|raw| {
+        let mut rest = raw.trim_end_matches('\r');
+        while let Some(tag) = rest.strip_prefix('[') {
+            let Some((value, tail)) = tag.split_once(']') else {
+                break;
+            };
+            if timestamp(value).is_some() {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    })
+}
+
+fn is_credit_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const CREDIT_PREFIXES: &[&str] = &[
+        "作词",
+        "作詞",
+        "作曲",
+        "编曲",
+        "編曲",
+        "制作人",
+        "製作人",
+        "监制",
+        "混音",
+        "母带",
+        "录音",
+        "吉他",
+        "贝斯",
+        "和声",
+        "演唱",
+        "原唱",
+        "歌词",
+        "词",
+        "曲",
+        "lyrics",
+        "lyricist",
+        "composer",
+        "composed by",
+        "arranged by",
+        "produced by",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in CREDIT_PREFIXES {
+        let matched = if prefix.is_ascii() {
+            lower
+                .strip_prefix(prefix)
+                .map(|rest| rest.trim_start())
+        } else {
+            trimmed
+                .strip_prefix(prefix)
+                .map(|rest| rest.trim_start())
+        };
+        if let Some(rest) = matched
+            && (rest.starts_with(':')
+                || rest.starts_with('：')
+                || rest.starts_with('-')
+                || rest.starts_with('/')
+                || rest.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_lines(lines: &mut Vec<LyricLine>) {
+    // Strip leading metadata credits (common in NetEase/Kugou, e.g. `作词 : ...`, `作曲 : ...`).
+    let mut start = 0;
+    while start < lines.len() {
+        let line = &lines[start];
+        let early = line.time_ms.is_none_or(|t| t <= 20_000);
+        if early && (line.text.trim().is_empty() || is_credit_line(&line.text)) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    if start > 0 && start < lines.len() {
+        lines.drain(0..start);
+    }
 }
 
 pub fn parse_lrc(input: &str) -> LyricDocument {
@@ -179,6 +264,7 @@ pub fn parse_lrc(input: &str) -> LyricDocument {
         }
         lines.sort_by_key(|line| line.time_ms);
     }
+    sanitize_lines(&mut lines);
     let synced = lines.iter().any(|line| line.time_ms.is_some());
     let mut doc = LyricDocument {
         lines,
@@ -198,91 +284,74 @@ pub fn active_index(document: &LyricDocument, position_ms: i64, offset_ms: i64) 
         .rposition(|line| line.time_ms.is_some_and(|time| time <= adjusted))
 }
 
-fn normalize(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn document(record: Record) -> LyricDocument {
-    let text = record
-        .synced_lyrics
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-        .or(record.plain_lyrics.as_deref())
-        .unwrap_or("");
-    let mut result = parse_lrc(text);
-    result.instrumental = record.instrumental;
-    result.source = "LRCLIB".into();
-    result
-}
-
-pub fn lookup(
-    title: &str,
-    artist: &str,
-    album: &str,
-    duration_secs: Option<f64>,
-) -> Result<Option<LyricDocument>, String> {
-    if title.trim().is_empty() {
+/// Executes the free/open-source multi-provider waterfall:
+/// - Japanese / Asian tracks: LRCLIB -> NetEase -> PetitLyrics -> Kugou
+/// - Global / Western tracks: LRCLIB -> NetEase -> Kugou
+///
+/// Stops immediately on the first valid synced lyrics (or instrumental),
+/// falling back to plain lyrics only if no synced source matches.
+pub fn lookup(track: &TrackQuery) -> Result<Option<LyricDocument>, String> {
+    let query = NormalizedQuery::from_track(track);
+    if query.clean_title.is_empty() {
         return Ok(None);
     }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("MediaPresence/0.1")
+        .timeout(Duration::from_secs(8))
+        .user_agent("MediaPresence/0.1 (https://github.com/local/media-presence)")
         .build()
         .map_err(|error| error.to_string())?;
-    if !artist.trim().is_empty() {
-        let mut query = vec![
-            ("track_name", title.to_owned()),
-            ("artist_name", artist.to_owned()),
-        ];
-        if !album.trim().is_empty() {
-            query.push(("album_name", album.to_owned()));
-        }
-        if let Some(duration) = duration_secs.filter(|value| value.is_finite() && *value > 0.0) {
-            query.push(("duration", duration.round().to_string()));
-        }
-        let response = client
-            .get("https://lrclib.net/api/get")
-            .query(&query)
-            .send()
-            .map_err(|error| error.to_string())?;
-        if response.status().is_success() {
-            return response
-                .json::<Record>()
-                .map(document)
-                .map(Some)
-                .map_err(|error| error.to_string());
-        }
-        if response.status() != reqwest::StatusCode::NOT_FOUND {
-            return Err(format!("LRCLIB: {}", response.status()));
+
+    let providers: Vec<Box<dyn LyricsProvider>> = if query.is_japanese {
+        vec![
+            Box::new(LrclibProvider),
+            Box::new(NetEaseProvider),
+            Box::new(PetitLyricsProvider),
+            Box::new(KugouProvider),
+        ]
+    } else {
+        vec![
+            Box::new(LrclibProvider),
+            Box::new(NetEaseProvider),
+            Box::new(KugouProvider),
+        ]
+    };
+
+    let mut plain_fallback: Option<LyricDocument> = None;
+    let mut any_succeeded = false;
+    let mut last_error: Option<String> = None;
+
+    for provider in providers {
+        match provider.search(&client, &query) {
+            Ok(Some(mut doc)) => {
+                any_succeeded = true;
+                if doc.instrumental {
+                    return Ok(Some(doc));
+                }
+                if doc.synced && !doc.lines.is_empty() {
+                    doc.ensure_annotated();
+                    return Ok(Some(doc));
+                }
+                if plain_fallback.is_none() && !doc.lines.is_empty() {
+                    doc.ensure_annotated();
+                    plain_fallback = Some(doc);
+                }
+            }
+            Ok(None) => {
+                any_succeeded = true;
+            }
+            Err(error) => {
+                last_error = Some(format!("{}: {error}", provider.name()));
+            }
         }
     }
-    let query = format!("{} {}", title.trim(), artist.trim());
-    let response = client
-        .get("https://lrclib.net/api/search")
-        .query(&[("q", query)])
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|error| error.to_string())?;
-    let records: Vec<Record> = response.json().map_err(|error| error.to_string())?;
-    let wanted_title = normalize(title);
-    let wanted_artist = normalize(artist);
-    let mut matches = records.into_iter().filter(|record| {
-        normalize(&record.track_name) == wanted_title
-            && !wanted_artist.is_empty()
-            && normalize(&record.artist_name) == wanted_artist
-            && duration_secs
-                .zip(record.duration)
-                .is_none_or(|(a, b)| (a - b).abs() <= 2.0)
-    });
-    let first = matches.next();
-    if matches.next().is_some() {
+
+    if let Some(doc) = plain_fallback {
+        return Ok(Some(doc));
+    }
+    if any_succeeded {
         return Ok(None);
     }
-    Ok(first.map(document))
+    Err(last_error.unwrap_or_else(|| "Could not contact lyrics providers".into()))
 }
 
 #[cfg(test)]
@@ -304,6 +373,23 @@ mod tests {
         );
         assert_eq!(active_index(&lyrics, 1000, 0), Some(0));
         assert_eq!(active_index(&lyrics, 1000, 500), Some(1));
+    }
+
+    #[test]
+    fn sanitizes_leading_netease_and_kugou_credit_lines() {
+        let raw = "\
+[00:00.000] 制作人 : Ayase
+[00:00.357] 作词 : Ayase
+[00:00.714] 作曲：Ayase
+[00:01.071] 编曲 : Ayase
+[00:01.430]沈むように溶けてゆくように
+[00:08.831]二人だけの空が広がる夜に";
+        assert!(has_valid_lrc_timestamps(raw));
+        let lyrics = parse_lrc(raw);
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].text, "沈むように溶けてゆくように");
+        assert!(!lyrics.lines[0].tokens.is_empty());
     }
 
     #[test]

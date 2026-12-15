@@ -14,12 +14,15 @@ colors:
     nearWhite: "#CBCBCB"
     emphasis: "#FDFDFD"
   lyricCard:
-    surface: "#3B1720"
+    wine: "#3B1720"
+    dark: "#1E1E1E"
+    midnight: "#17223B"
     furigana: "#E0869A"
     romaji: "#B3B3B3"
+    defaultOpacity: 0.92
   window:
     defaultOpacity: 0.88
-    minOpacity: 0.25
+    minOpacity: 0.00
     maxOpacity: 1.00
   surface:
     cardDark: "#252525"
@@ -152,12 +155,13 @@ Geometri antarmuka mengandalkan bentuk **pill dan lingkaran**: tombol aksi memak
 - **Circular Icon Button (`50%`)**: Ukuran `36 × 36 px` (atau `34 × 34 px` kompak), latar `#1F1F1F`, radius `50%`, dipakai untuk tombol pengaturan (`⚙`).
 - **Outlined Pill**: Latar transparan, garis tepi `1px solid #4D4D4D` (fokus `#7C7C7C`), teks `#FFFFFF` / `#B3B3B3`.
 
-### Lyric Stage Card
-- Latar `#3B1720` (dengan alpha mengikuti pengaturan opasitas agar tetap kontras di atas desktop/video), radius `14px`, tanpa border, padding `24px 28px`, bayangan berat (`0 14px 36px rgba(0,0,0,0.42)`).
-- Konten terpusat vertikal dan horizontal menggunakan kolom token 3 lapis (`flex-wrap`, `justify-center`, `items-end`):
-  1. Furigana `#E0869A` tepat di atas token berkanji.
-  2. Teks asli `#FFFFFF` tebal di tengah.
-  3. Ejaan romaji terpisah tepat di bawah masing-masing token (mendukung mode **Per kata** dan **Per suku kata**).
+### Lyric Stage Card & Karaoke Motion
+- **Preset Gaya Blok**: Empat pilihan di menu **Atur** — **Wine** (`#3B1720` / furigana `#E0869A`), **Gelap** (`#1E1E1E` / `#1ED760`), **Malam** (`#17223B` / `#8FB8FF`), dan **Bening** (kaca tipis transparan).
+- **Opasitas Terpisah (`0%–100%`)**: **Opasitas blok** (`card_opacity`, default `92%`) dan **Opasitas jendela** (`bg_opacity`, default `88%`) diatur independen sehingga pengguna bisa membuat mode *floating karaoke* penuh (jendela `0%` + blok `80%`, atau sebaliknya). Saat opasitas blok `< 5%`, bayangan kartu otomatis dimatikan.
+- **Animasi Transisi Karaoke (opsional lewat toggle `Animasi`, aktif secara default, mematuhi `reduce_motion`)**:
+  - **Baris aktif**: meluncur naik (`14px → 0px`) sambil *fade-in* (`340ms`, `ease_out_quint`) pada native refresh rate lewat `AnimationExt::with_animation`.
+  - **Gema baris sebelumnya**: baris sebelumnya tampil lembut di atas kartu dan meluncur pudar (`320ms`, `ease_out_quint`).
+  - **Antisipasi baris berikutnya + romaji**: baris berikutnya tampil di bawah kartu lengkap dengan romaji ringkas di bawahnya (mengikuti mode **Per kata** atau **Per suku kata** saat romaji aktif), meluncur halus saat berganti, dan meningkat kontrasnya `650ms` menjelang timestamp masuk sebagai aba-aba bernyanyi.
 - Bila belum ada lirik aktif, kartu digantikan teks status terpusat (`#B3B3B3`).
 
 ### Embedded Window Header & Overlay Popovers

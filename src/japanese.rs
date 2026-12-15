@@ -208,6 +208,42 @@ pub fn to_mora_tokens(tokens: &[JapaneseToken]) -> Vec<JapaneseToken> {
     out
 }
 
+/// Formats a compact single-line romaji preview (used beneath the upcoming lyric line).
+pub fn format_romaji_preview(text: &str, tokens: &[JapaneseToken], mora: bool) -> String {
+    if !has_japanese(text) {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for token in tokens {
+        let trimmed = token.surface.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let piece = if mora {
+            if has_kanji(trimmed) && !token.hiragana.is_empty() {
+                mora_romaji_from_kana(&token.hiragana)
+            } else if has_kana(trimmed) && trimmed.chars().all(is_kana) {
+                let chunks = split_kana_morae(trimmed);
+                if chunks.len() <= 1 {
+                    token.romaji.clone()
+                } else {
+                    mora_romaji_from_kana(trimmed)
+                }
+            } else {
+                token.romaji.clone()
+            }
+        } else {
+            token.romaji.clone()
+        };
+        if !piece.is_empty() {
+            parts.push(piece);
+        } else if trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+            parts.push(trimmed.to_ascii_lowercase());
+        }
+    }
+    parts.join(" ")
+}
+
 fn dictionary() -> Option<Dictionary> {
     DICTIONARY
         .get_or_init(|| load_dictionary("embedded://ipadic").ok())
@@ -346,6 +382,21 @@ mod tests {
             .map(|t| (t.surface.as_str(), t.romaji.as_str()))
             .collect();
         assert_eq!(pairs, vec![("メ", "me"), ("ロ", "ro"), ("ディ", "di")]);
+    }
+
+    #[test]
+    fn formats_next_line_romaji_preview_in_word_and_mora_modes() {
+        let line = "あんたは酔っ払うと";
+        let tokens = annotate(line);
+        assert_eq!(
+            format_romaji_preview(line, &tokens, false),
+            "anta wa yopparau to"
+        );
+        assert_eq!(
+            format_romaji_preview(line, &tokens, true),
+            "a·n·ta wa yo·ppa·ra·u to"
+        );
+        assert_eq!(format_romaji_preview("Hello world", &annotate("Hello world"), false), "");
     }
 
     #[test]

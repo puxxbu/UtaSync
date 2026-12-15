@@ -1,6 +1,7 @@
 mod japanese;
 mod lyrics;
 mod media;
+mod providers;
 mod settings;
 mod ui;
 mod window;

@@ -77,10 +77,10 @@ Urutan awal mengikuti daftar pada screenshot. File `.lrc` pilihan pengguna dan c
 
 | Prioritas online | Penyedia | Format dan peran |
 |---|---|---|
-| 1 | LRCLIB | Katalog global, dengan LRC tersinkron dan teks biasa bila tersedia. API v1 menjadi integrasi pertama. [Dokumentasi LRCLIB](https://lrclib.net/docs) |
-| 2 | NetEase Cloud Music | Kandidat fallback lirik tersinkron, terutama untuk lagu Asia dan Jepang. Verifikasi ketersediaan akses lirik untuk aplikasi desktop serta uji judul Jepang dari daftar lagu proyek. [NetEase Cloud Music](https://music.163.com/) |
-| 3 | QQ Music | Kandidat fallback lirik tersinkron untuk katalog Asia. Verifikasi akses, ketersediaan timestamp, dan format yang bisa dinormalisasi ke baris lirik. [Tencent Music](https://www.tencentmusic.com/en-us/business.html) |
-| 4 | UtaTen | Fallback teks lirik Jepang dalam mode baca. Pertahankan furigana jika feed menyertakannya. UtaTen menawarkan data lirik berbayar untuk badan usaha, jadi integrasi bergantung pada akses feed. [Furigana UtaTen](https://utaten.com/specialArticle/index/3018) · [Layanan data lirik UtaTen](https://utaten.com/specialArticle/index/3170) |
+| 1 | LRCLIB | Katalog open-source (MIT) gratis, exact match + search dengan toleransi durasi. [Dokumentasi LRCLIB](https://lrclib.net/docs) |
+| 2 | NetEase Cloud Music (163) | Fallback utama untuk lagu Jepang (major hingga indie), anime, dan global dengan duration matching dan sanitasi baris credit `作词`/`作曲`. |
+| 3 | PetitLyrics (プチリリ) | Fallback khusus lagu Jepang/Asia (`wsy` XML tersinkron jika tersedia + teks Jepang untuk mode baca). |
+| 4 | Kugou Music | Fallback katalog Asia/Jepang dan global dengan format `.lrc` UTF-8 Base64 tersinkron serta toleransi durasi. |
 
 Aktifkan adaptor tambahan setelah akses dan hasilnya terverifikasi. Di antara penyedia aktif, berhenti saat menemukan lirik bertimestamp dengan kecocokan yang kuat. Simpan hasil teks yang cocok sebagai cadangan bila pencarian berikutnya tidak menemukan lirik sinkron. Untuk cover, live, atau versi dengan durasi berbeda, minta pengguna memilih versi bila kecocokannya ambigu. Simpan asal hasil untuk membedakan versi dan offset antarpenyedia.
 

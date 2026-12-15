@@ -15,16 +15,28 @@ pub enum RomajiMode {
     Mora,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LyricCardStyle {
+    #[default]
+    Wine,
+    Dark,
+    Midnight,
+    Clear,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub show_romaji: bool,
     pub show_hiragana: bool,
     pub romaji_mode: RomajiMode,
+    pub lyric_style: LyricCardStyle,
+    pub karaoke_animation: bool,
     pub always_on_top: bool,
     pub online_enabled: bool,
     pub font_size: f32,
     pub bg_opacity: f32,
+    pub card_opacity: f32,
     pub offsets: HashMap<String, i64>,
     pub imports: HashMap<String, String>,
 }
@@ -35,10 +47,13 @@ impl Default for Settings {
             show_romaji: true,
             show_hiragana: true,
             romaji_mode: RomajiMode::Word,
+            lyric_style: LyricCardStyle::Wine,
+            karaoke_animation: true,
             always_on_top: false,
             online_enabled: true,
             font_size: 28.0,
             bg_opacity: 0.88,
+            card_opacity: 0.92,
             offsets: HashMap::new(),
             imports: HashMap::new(),
         }
@@ -129,6 +144,9 @@ mod tests {
             ))
             .join("settings.json");
         let mut settings = Settings::default();
+        settings.lyric_style = LyricCardStyle::Midnight;
+        settings.card_opacity = 0.6;
+        settings.karaoke_animation = false;
         let track = Settings::track("夜空", "Artist", "Album");
         settings.offsets.insert(track.clone(), 500);
         settings.imports.insert(track.clone(), "[00:01]夜空".into());
@@ -136,6 +154,9 @@ mod tests {
         settings.offsets.insert(track.clone(), -100);
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.lyric_style, LyricCardStyle::Midnight);
+        assert_eq!(loaded.card_opacity, 0.6);
+        assert!(!loaded.karaoke_animation);
         assert_eq!(loaded.offsets.get(&track), Some(&-100));
         assert_eq!(
             loaded.imports.get(&track).map(String::as_str),

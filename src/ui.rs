@@ -2,11 +2,11 @@ use crate::{
     japanese,
     lyrics::{self, LyricDocument, LyricsCache},
     media::{MediaMonitor, MediaState},
-    settings::{RomajiMode, Settings},
+    settings::{LyricCardStyle, RomajiMode, Settings},
 };
 use gpui::{
-    Context, FontWeight, KeyBinding, MouseButton, Window, WindowControlArea, actions, div,
-    prelude::*, px, rgb, rgba,
+    Animation, AnimationExt, Context, FontWeight, KeyBinding, MouseButton, Rgba, Window,
+    WindowControlArea, actions, div, ease_out_quint, prelude::*, px, rgb, rgba,
 };
 use std::{
     sync::mpsc::{self, Receiver, Sender},
@@ -27,8 +27,43 @@ const TEXT_PRIMARY: u32 = 0xFFFFFF;
 const TEXT_SECONDARY: u32 = 0xB3B3B3;
 const TEXT_NEAR_WHITE: u32 = 0xD4D4D4;
 const TEXT_ERROR: u32 = 0xF3727F;
-const LYRIC_CARD_BG: u32 = 0x3B1720;
-const LYRIC_FURIGANA: u32 = 0xE0869A;
+
+struct LyricPalette {
+    card_bg: Rgba,
+    card_border: Option<Rgba>,
+    furigana: u32,
+    show_shadow: bool,
+}
+
+fn lyric_palette(style: LyricCardStyle, card_opacity: f32) -> LyricPalette {
+    let alpha = card_opacity.clamp(0.0, 1.0);
+    match style {
+        LyricCardStyle::Wine => LyricPalette {
+            card_bg: rgb(0x3B1720).alpha(alpha),
+            card_border: None,
+            furigana: 0xE0869A,
+            show_shadow: alpha >= 0.05,
+        },
+        LyricCardStyle::Dark => LyricPalette {
+            card_bg: rgb(0x1E1E1E).alpha(alpha),
+            card_border: (alpha >= 0.05).then(|| rgba(0xFFFFFF12)),
+            furigana: 0x1ED760,
+            show_shadow: alpha >= 0.05,
+        },
+        LyricCardStyle::Midnight => LyricPalette {
+            card_bg: rgb(0x17223B).alpha(alpha),
+            card_border: None,
+            furigana: 0x8FB8FF,
+            show_shadow: alpha >= 0.05,
+        },
+        LyricCardStyle::Clear => LyricPalette {
+            card_bg: rgb(0xFFFFFF).alpha(alpha * 0.12),
+            card_border: (alpha >= 0.05).then(|| rgb(0xFFFFFF).alpha(alpha * 0.18)),
+            furigana: 0xE0869A,
+            show_shadow: false,
+        },
+    }
+}
 
 pub struct MediaView {
     media_rx: Receiver<Result<MediaState, String>>,
@@ -49,6 +84,8 @@ pub struct MediaView {
     pinned: bool,
     imported: bool,
     generation: u64,
+    last_line_key: (u64, Option<usize>),
+    line_anim_seq: u64,
     settings: Settings,
     settings_rx: Receiver<(Settings, LyricsCache)>,
     save_tx: Sender<Settings>,
@@ -82,7 +119,7 @@ impl MediaView {
                 }
                 let value = match &mut monitor {
                     Some(monitor) => monitor.snapshot(preferred.as_deref()),
-                    None => Err("Media Windows belum tersedia".into()),
+                    None => Err("Windows media is unavailable".into()),
                 };
                 if media_tx.send(value).is_err() {
                     break;
@@ -108,13 +145,16 @@ impl MediaView {
             }
         });
         cx.spawn(async move |this, cx| {
+            let mut fast_tick = false;
             loop {
+                let wait_ms = if fast_tick { 33 } else { 250 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(wait_ms))
                     .await;
                 if this
                     .update(cx, |view, cx| {
                         view.refresh();
+                        fast_tick = view.is_actively_playing();
                         cx.notify();
                     })
                     .is_err()
@@ -133,7 +173,7 @@ impl MediaView {
             media_received_at: None,
             key: String::new(),
             lyrics: None,
-            status: "Putar musik untuk menampilkan lirik.".into(),
+            status: "Play music to display lyrics.".into(),
             selected: None,
             offset: 0,
             show_hiragana: true,
@@ -143,6 +183,8 @@ impl MediaView {
             pinned: false,
             imported: false,
             generation: 0,
+            last_line_key: (0, None),
+            line_anim_seq: 0,
             settings: Settings::default(),
             settings_rx,
             save_tx,
@@ -152,6 +194,13 @@ impl MediaView {
             restore_pin: false,
             focus_handle,
         }
+    }
+
+    fn is_actively_playing(&self) -> bool {
+        self.media
+            .selected
+            .and_then(|i| self.media.sessions.get(i))
+            .is_some_and(|session| session.playing)
     }
 
     fn save_settings(&self) {
@@ -193,9 +242,23 @@ impl MediaView {
         cx.notify();
     }
 
+    fn toggle_karaoke_animation(&mut self, cx: &mut Context<Self>) {
+        self.settings.karaoke_animation = !self.settings.karaoke_animation;
+        self.save_settings();
+        cx.notify();
+    }
+
     fn set_romaji_mode(&mut self, mode: RomajiMode, cx: &mut Context<Self>) {
         if self.settings.romaji_mode != mode {
             self.settings.romaji_mode = mode;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn set_lyric_style(&mut self, style: LyricCardStyle, cx: &mut Context<Self>) {
+        if self.settings.lyric_style != style {
+            self.settings.lyric_style = style;
             self.save_settings();
             cx.notify();
         }
@@ -223,9 +286,16 @@ impl MediaView {
         cx.notify();
     }
 
-    fn adjust_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
+    fn adjust_bg_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
         let next = ((self.settings.bg_opacity + delta) * 100.0).round() / 100.0;
-        self.settings.bg_opacity = next.clamp(0.25, 1.0);
+        self.settings.bg_opacity = next.clamp(0.0, 1.0);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn adjust_card_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = ((self.settings.card_opacity + delta) * 100.0).round() / 100.0;
+        self.settings.card_opacity = next.clamp(0.0, 1.0);
         self.save_settings();
         cx.notify();
     }
@@ -302,6 +372,7 @@ impl MediaView {
                         self.offset = 0;
                         self.imported = false;
                         self.generation = self.generation.wrapping_add(1);
+                        self.last_line_key = (self.generation, None);
                         self.track_key = session
                             .map(|s| Settings::track(&s.title, &s.artist, &s.album))
                             .unwrap_or_default();
@@ -311,7 +382,7 @@ impl MediaView {
                                 let doc = lyrics::parse_lrc(text);
                                 self.lyrics = Some(doc);
                                 self.imported = true;
-                                self.status = "Lirik lokal".into();
+                                self.status = "Local lyrics".into();
                                 self.media = state;
                                 continue;
                             }
@@ -327,26 +398,30 @@ impl MediaView {
                                 continue;
                             }
                             if !self.settings.online_enabled {
-                                self.status = "Pencarian online nonaktif.".into();
+                                self.status = "Online search is off.".into();
                                 self.media = state;
                                 continue;
                             }
-                            self.status = "Mencari lirik…".into();
+                            self.status = "Searching for lyrics…".into();
                             let session = session.clone();
                             let tx = self.result_tx.clone();
                             let generation = self.generation;
                             let track_key = self.track_key.clone();
                             std::thread::spawn(move || {
-                                let result = lyrics::lookup(
-                                    &session.title,
-                                    &session.artist,
-                                    &session.album,
-                                    session.duration_ms.map(|ms| ms as f64 / 1000.0),
-                                );
+                                let query = crate::providers::TrackQuery {
+                                    title: session.title,
+                                    artist: session.artist,
+                                    album: session.album,
+                                    duration_secs: session
+                                        .duration_ms
+                                        .map(|ms| ms as f64 / 1000.0),
+                                    genres: session.genres,
+                                };
+                                let result = lyrics::lookup(&query);
                                 let _ = tx.send((generation, track_key, None, result));
                             });
                         } else {
-                            self.status = "Putar musik untuk menampilkan lirik.".into();
+                            self.status = "Play music to display lyrics.".into();
                         }
                     }
                     self.media = state;
@@ -380,9 +455,9 @@ impl MediaView {
                     self.status = status_label(&document, false);
                     self.lyrics = Some(document);
                 }
-                Ok(None) => self.status = "Lirik belum ditemukan. Impor .lrc lewat Atur.".into(),
+                Ok(None) => self.status = "Lyrics not found. Import an .lrc file in Settings.".into(),
                 Err(_) => {
-                    self.status = "Lirik gagal dimuat. Coba Muat ulang atau Impor .lrc.".into()
+                    self.status = "Failed to load lyrics. Try Reload or import an .lrc file.".into()
                 }
             }
         }
@@ -391,12 +466,12 @@ impl MediaView {
 
 fn status_label(document: &LyricDocument, from_cache: bool) -> String {
     if document.instrumental {
-        return "Lagu instrumental.".into();
+        return "Instrumental track.".into();
     }
     let base = if document.synced {
-        "Tersinkron"
+        "Synced"
     } else {
-        "Tanpa sinkronisasi"
+        "Unsynced"
     };
     if from_cache {
         format!("{base} (cache)")
@@ -424,7 +499,7 @@ fn friendly_source(raw: &str) -> String {
     } else if lower.contains("musicbee") {
         "MusicBee".into()
     } else if raw.is_empty() {
-        "Otomatis".into()
+        "Automatic".into()
     } else {
         let base = raw.rsplit('!').next().unwrap_or(raw);
         base.strip_suffix(".exe").unwrap_or(base).to_owned()
@@ -610,7 +685,7 @@ impl Render for MediaView {
             "{} ▾",
             session
                 .map(|s| friendly_source(&s.source))
-                .unwrap_or_else(|| "Otomatis".into())
+                .unwrap_or_else(|| "Automatic".into())
         );
         let playing = session.is_some_and(|s| s.playing);
         let duration = session.and_then(|s| s.duration_ms);
@@ -650,9 +725,14 @@ impl Render for MediaView {
             })
             .unwrap_or_default();
 
+        let mut active_index: Option<usize> = None;
+        let mut prev_text = String::new();
         let mut active_text = String::new();
         let mut active_tokens: Vec<japanese::JapaneseToken> = Vec::new();
         let mut next_text = String::new();
+        let mut next_tokens: Vec<japanese::JapaneseToken> = Vec::new();
+        let mut next_anticipation: f32 = 0.0;
+
         if let Some(doc) = &self.lyrics
             && !doc.instrumental
         {
@@ -662,18 +742,45 @@ impl Render for MediaView {
                 0
             };
             if let Some(line) = doc.lines.get(index) {
+                active_index = Some(index);
                 active_text = line.text.clone();
                 active_tokens = line.tokens.clone();
+                if index > 0 {
+                    prev_text = doc
+                        .lines
+                        .get(index - 1)
+                        .map(|l| l.text.clone())
+                        .unwrap_or_default();
+                }
+                let next_line = doc.lines.get(index + 1);
+                if let Some(next) = next_line {
+                    next_text = next.text.clone();
+                    next_tokens = next.tokens.clone();
+                }
+
+                if doc.synced && raw_position.is_some() {
+                    let adjusted = (position as i64).saturating_add(self.offset);
+                    if let Some(next_start) = next_line.and_then(|l| l.time_ms) {
+                        let remaining = next_start - adjusted;
+                        if (0..=650).contains(&remaining) {
+                            next_anticipation = 1.0 - (remaining as f32 / 650.0);
+                        }
+                    }
+                }
             }
-            next_text = doc
-                .lines
-                .get(index + 1)
-                .map(|l| l.text.clone())
-                .unwrap_or_default();
         }
 
-        let bg_opacity = self.settings.bg_opacity.clamp(0.25, 1.0);
-        let card_opacity = (bg_opacity + 0.08).clamp(0.42, 0.96);
+        let current_line_key = (self.generation, active_index);
+        if current_line_key != self.last_line_key {
+            self.last_line_key = current_line_key;
+            self.line_anim_seq = self.line_anim_seq.wrapping_add(1);
+        }
+        let anim_seq = self.line_anim_seq;
+        let animate = self.settings.karaoke_animation;
+
+        let bg_opacity = self.settings.bg_opacity.clamp(0.0, 1.0);
+        let card_opacity = self.settings.card_opacity.clamp(0.0, 1.0);
+        let palette = lyric_palette(self.settings.lyric_style, card_opacity);
 
         let main_size = self.settings.font_size.clamp(20.0, 44.0);
         let furigana_size = (main_size * 0.42).clamp(10.0, 15.0);
@@ -682,6 +789,15 @@ impl Render for MediaView {
 
         let line_has_japanese = japanese::has_japanese(&active_text);
         let romaji_mode = self.settings.romaji_mode;
+        let next_romaji = if self.show_romaji && !next_text.is_empty() {
+            japanese::format_romaji_preview(
+                &next_text,
+                &next_tokens,
+                romaji_mode == RomajiMode::Mora,
+            )
+        } else {
+            String::new()
+        };
         let display_tokens = match romaji_mode {
             RomajiMode::Word => active_tokens,
             RomajiMode::Mora => japanese::to_mora_tokens(&active_tokens),
@@ -693,6 +809,7 @@ impl Render for MediaView {
         let show_token_romaji = self.show_romaji && line_has_japanese;
 
         let mut words = div()
+            .relative()
             .flex()
             .flex_wrap()
             .justify_center()
@@ -725,7 +842,7 @@ impl Render for MediaView {
                                 .text_size(px(furigana_size))
                                 .font_weight(FontWeight::MEDIUM)
                                 .line_height(gpui::relative(1.2))
-                                .text_color(rgb(LYRIC_FURIGANA))
+                                .text_color(rgb(palette.furigana))
                                 .child(reading),
                         )
                     })
@@ -752,8 +869,9 @@ impl Render for MediaView {
             );
         }
 
-        let is_error = self.status.contains("gagal") || self.status.contains("belum tersedia");
+        let is_error = self.status.contains("Failed") || self.status.contains("unavailable");
         let popover_open = self.source_open || self.settings_open;
+        let next_alpha = (0.46 + next_anticipation * 0.36).clamp(0.46, 0.85);
 
         div()
             .id("media-view")
@@ -769,8 +887,10 @@ impl Render for MediaView {
             .size_full()
             .rounded(px(14.0))
             .overflow_hidden()
-            .border_1()
-            .border_color(rgba(0xFFFFFF14))
+            .when(bg_opacity >= 0.05, |el| {
+                el.border_1()
+                    .border_color(rgb(0xFFFFFF).alpha((bg_opacity * 0.09).clamp(0.03, 0.09)))
+            })
             .flex()
             .flex_col()
             .bg(rgb(BG_BASE).alpha(bg_opacity))
@@ -846,7 +966,7 @@ impl Render for MediaView {
                                 ghost_pill("pin", self.pinned, false, cx, |this, window, cx| {
                                     this.toggle_pin(window, cx);
                                 })
-                                .child(if self.pinned { "Disematkan" } else { "Semat" }),
+                                .child(if self.pinned { "Pinned" } else { "Pin" }),
                             )
                             .child(
                                 ghost_pill(
@@ -860,7 +980,7 @@ impl Render for MediaView {
                                         cx.notify();
                                     },
                                 )
-                                .child("Atur"),
+                                .child("Settings"),
                             )
                             .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(rgba(0xFFFFFF1F)))
                             .child(
@@ -915,7 +1035,7 @@ impl Render for MediaView {
                         .my_2()
                         .p_5()
                         .rounded(px(14.0))
-                        .bg(rgb(BG_SURFACE).alpha(card_opacity))
+                        .bg(rgb(BG_SURFACE).alpha(card_opacity.max(0.2)))
                         .text_size(px(17.0))
                         .line_height(gpui::relative(1.65))
                         .text_color(rgb(TEXT_NEAR_WHITE))
@@ -931,9 +1051,9 @@ impl Render for MediaView {
                         .items_center()
                         .justify_center()
                         .px_6()
-                        .pt_2()
-                        .pb_3()
-                        .gap_4()
+                        .pt_1()
+                        .pb_2()
+                        .gap_3()
                         .when(active_text.is_empty(), |el| {
                             el.child(
                                 div()
@@ -948,31 +1068,105 @@ impl Render for MediaView {
                             )
                         })
                         .when(!active_text.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(616.0))
-                                    .rounded(px(14.0))
-                                    .bg(rgb(LYRIC_CARD_BG).alpha(card_opacity))
-                                    .shadow_lg()
-                                    .px_7()
-                                    .py_6()
+                            let mut lyric_card = div()
+                                .relative()
+                                .overflow_hidden()
+                                .w_full()
+                                .max_w(px(616.0))
+                                .rounded(px(14.0))
+                                .bg(palette.card_bg)
+                                .when_some(palette.card_border, |card, border| {
+                                    card.border_1().border_color(border)
+                                })
+                                .when(palette.show_shadow, |card| card.shadow_lg())
+                                .px_7()
+                                .py_5()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center();
+                            lyric_card = if animate {
+                                lyric_card.child(words.with_animation(
+                                    ("lyric-active", anim_seq),
+                                    Animation::new(Duration::from_millis(340))
+                                        .with_easing(ease_out_quint()),
+                                    |el, delta| {
+                                        let slide = (1.0 - delta) * 14.0;
+                                        el.top(px(slide)).opacity(delta)
+                                    },
+                                ))
+                            } else {
+                                lyric_card.child(words)
+                            };
+
+                            el.when(!prev_text.is_empty(), |stage| {
+                                let prev = div()
+                                    .relative()
+                                    .max_w(px(540.0))
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(TEXT_PRIMARY).alpha(0.32))
+                                    .text_center()
+                                    .truncate()
+                                    .child(prev_text);
+                                if animate {
+                                    stage.child(prev.with_animation(
+                                        ("lyric-prev", anim_seq),
+                                        Animation::new(Duration::from_millis(320))
+                                            .with_easing(ease_out_quint()),
+                                        |el, delta| {
+                                            let drift = (1.0 - delta) * 8.0;
+                                            let fade = 0.35 + (1.0 - delta) * 0.55;
+                                            el.top(px(drift)).opacity(fade)
+                                        },
+                                    ))
+                                } else {
+                                    stage.child(prev)
+                                }
+                            })
+                            .child(lyric_card)
+                            .when(!next_text.is_empty(), |stage| {
+                                let next = div()
+                                    .relative()
+                                    .max_w(px(560.0))
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .justify_center()
-                                    .child(words),
-                            )
-                            .when(!next_text.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .max_w(px(560.0))
-                                        .text_size(px(13.5))
-                                        .text_color(rgba(0xFFFFFF75))
-                                        .text_center()
-                                        .truncate()
-                                        .child(next_text),
-                                )
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(13.5))
+                                            .text_color(rgb(TEXT_PRIMARY).alpha(next_alpha))
+                                            .text_center()
+                                            .truncate()
+                                            .child(next_text),
+                                    )
+                                    .when(!next_romaji.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(11.0))
+                                                .text_color(
+                                                    rgb(TEXT_PRIMARY).alpha(next_alpha * 0.72),
+                                                )
+                                                .text_center()
+                                                .truncate()
+                                                .child(next_romaji),
+                                        )
+                                    });
+                                if animate {
+                                    stage.child(next.with_animation(
+                                        ("lyric-next", anim_seq),
+                                        Animation::new(Duration::from_millis(300))
+                                            .with_easing(ease_out_quint()),
+                                        |el, delta| {
+                                            let slide = (1.0 - delta) * 8.0;
+                                            el.top(px(slide)).opacity(0.35 + delta * 0.65)
+                                        },
+                                    ))
+                                } else {
+                                    stage.child(next)
+                                }
                             })
                         }),
                 )
@@ -1049,7 +1243,7 @@ impl Render for MediaView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(group_title("Sumber media"))
+                    .child(group_title("Media source"))
                     .child(
                         interactive_row(
                             "source-auto",
@@ -1059,7 +1253,7 @@ impl Render for MediaView {
                                 this.select_source(None, cx);
                             },
                         )
-                        .child("Otomatis")
+                        .child("Automatic")
                         .when(self.selected.is_none(), |row| {
                             row.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT_GREEN)))
                         }),
@@ -1087,7 +1281,9 @@ impl Render for MediaView {
                 el.child(panel)
             })
             .when(self.settings_open, |el| {
-                let opacity_pct = (bg_opacity * 100.0).round() as i32;
+                let bg_pct = (bg_opacity * 100.0).round() as i32;
+                let card_pct = (card_opacity * 100.0).round() as i32;
+                let lyric_style = self.settings.lyric_style;
                 el.child(
                     div()
                         .id("settings-popover")
@@ -1096,7 +1292,9 @@ impl Render for MediaView {
                         .absolute()
                         .top(px(48.0))
                         .right(px(12.0))
-                        .w(px(300.0))
+                        .w(px(312.0))
+                        .max_h(px(330.0))
+                        .overflow_y_scroll()
                         .p_3p5()
                         .rounded(px(12.0))
                         .bg(rgba(0x202020F5))
@@ -1111,7 +1309,7 @@ impl Render for MediaView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(group_title("Tampilan lirik"))
+                                .child(group_title("Lyrics display"))
                                 .child(
                                     div()
                                         .flex()
@@ -1135,6 +1333,15 @@ impl Render for MediaView {
                                                 |this, _, cx| this.toggle_romaji(cx),
                                             )
                                             .child("Romaji"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "karaoke-anim",
+                                                self.settings.karaoke_animation,
+                                                cx,
+                                                |this, _, cx| this.toggle_karaoke_animation(cx),
+                                            )
+                                            .child("Animation"),
                                         )
                                         .child(
                                             div()
@@ -1179,7 +1386,7 @@ impl Render for MediaView {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(group_title("Ejaan romaji"))
+                                .child(group_title("Romaji style"))
                                 .child(
                                     div()
                                         .flex()
@@ -1194,7 +1401,7 @@ impl Render for MediaView {
                                                     this.set_romaji_mode(RomajiMode::Word, cx)
                                                 },
                                             )
-                                            .child("Per kata"),
+                                            .child("By word"),
                                         )
                                         .child(
                                             setting_pill(
@@ -1205,46 +1412,164 @@ impl Render for MediaView {
                                                     this.set_romaji_mode(RomajiMode::Mora, cx)
                                                 },
                                             )
-                                            .child("Per suku kata"),
+                                            .child("By syllable"),
                                         ),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(group_title("Opasitas latar"))
+                                .flex_col()
+                                .gap_2()
+                                .child(group_title("Lyrics style & opacity"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            setting_pill(
+                                                "style-wine",
+                                                lyric_style == LyricCardStyle::Wine,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_lyric_style(LyricCardStyle::Wine, cx)
+                                                },
+                                            )
+                                            .child("Wine"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "style-dark",
+                                                lyric_style == LyricCardStyle::Dark,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_lyric_style(LyricCardStyle::Dark, cx)
+                                                },
+                                            )
+                                            .child("Dark"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "style-midnight",
+                                                lyric_style == LyricCardStyle::Midnight,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_lyric_style(
+                                                        LyricCardStyle::Midnight,
+                                                        cx,
+                                                    )
+                                                },
+                                            )
+                                            .child("Midnight"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "style-clear",
+                                                lyric_style == LyricCardStyle::Clear,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_lyric_style(LyricCardStyle::Clear, cx)
+                                                },
+                                            )
+                                            .child("Clear"),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .justify_between()
                                         .child(
-                                            setting_pill(
-                                                "opacity-minus",
-                                                false,
-                                                cx,
-                                                |this, _, cx| this.adjust_opacity(-0.10, cx),
-                                            )
-                                            .child("−"),
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .child("Lyrics opacity"),
                                         )
                                         .child(
                                             div()
-                                                .w(px(38.0))
-                                                .text_center()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    setting_pill(
+                                                        "card-opacity-minus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_card_opacity(-0.10, cx)
+                                                        },
+                                                    )
+                                                    .child("−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(38.0))
+                                                        .text_center()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(format!("{card_pct}%")),
+                                                )
+                                                .child(
+                                                    setting_pill(
+                                                        "card-opacity-plus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_card_opacity(0.10, cx)
+                                                        },
+                                                    )
+                                                    .child("+"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
                                                 .text_size(px(11.5))
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                                .child(format!("{opacity_pct}%")),
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .child("Window opacity"),
                                         )
                                         .child(
-                                            setting_pill(
-                                                "opacity-plus",
-                                                false,
-                                                cx,
-                                                |this, _, cx| this.adjust_opacity(0.10, cx),
-                                            )
-                                            .child("+"),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    setting_pill(
+                                                        "opacity-minus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_bg_opacity(-0.10, cx)
+                                                        },
+                                                    )
+                                                    .child("−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(38.0))
+                                                        .text_center()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(format!("{bg_pct}%")),
+                                                )
+                                                .child(
+                                                    setting_pill(
+                                                        "opacity-plus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_bg_opacity(0.10, cx)
+                                                        },
+                                                    )
+                                                    .child("+"),
+                                                ),
                                         ),
                                 ),
                         )
@@ -1253,7 +1578,7 @@ impl Render for MediaView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(group_title("Offset sinkronisasi"))
+                                .child(group_title("Sync offset"))
                                 .child(
                                     div()
                                         .flex()
@@ -1291,7 +1616,7 @@ impl Render for MediaView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(group_title("Sumber lirik"))
+                                .child(group_title("Lyrics source"))
                                 .child(
                                     div()
                                         .flex()
@@ -1305,13 +1630,13 @@ impl Render for MediaView {
                                                 cx,
                                                 |this, _, cx| this.toggle_online(cx),
                                             )
-                                            .child("Pencarian online"),
+                                            .child("Online search"),
                                         )
                                         .child(
                                             setting_pill("import-lrc", false, cx, |this, _, _| {
                                                 this.open_import_dialog();
                                             })
-                                            .child("Impor .lrc"),
+                                            .child("Import .lrc"),
                                         )
                                         .child(
                                             setting_pill(
@@ -1320,7 +1645,7 @@ impl Render for MediaView {
                                                 cx,
                                                 |this, _, cx| this.reload_current_lyrics(cx),
                                             )
-                                            .child("Muat ulang"),
+                                            .child("Reload"),
                                         ),
                                 ),
                         ),
