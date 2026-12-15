@@ -1,0 +1,1330 @@
+use crate::{
+    japanese,
+    lyrics::{self, LyricDocument, LyricsCache},
+    media::{MediaMonitor, MediaState},
+    settings::{RomajiMode, Settings},
+};
+use gpui::{
+    Context, FontWeight, KeyBinding, MouseButton, Window, WindowControlArea, actions, div,
+    prelude::*, px, rgb, rgba,
+};
+use std::{
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
+
+actions!(media_view, [Tab, TabPrev, CloseMenu]);
+
+type LookupResult = (u64, String, Option<String>, Result<Option<LyricDocument>, String>);
+
+const BG_BASE: u32 = 0x121212;
+const BG_SURFACE: u32 = 0x181818;
+const BG_PILL: u32 = 0x2A2A2A;
+const BG_PILL_HOVER: u32 = 0x363636;
+const BG_PANEL: u32 = 0x202020;
+const ACCENT_GREEN: u32 = 0x1ED760;
+const TEXT_PRIMARY: u32 = 0xFFFFFF;
+const TEXT_SECONDARY: u32 = 0xB3B3B3;
+const TEXT_NEAR_WHITE: u32 = 0xD4D4D4;
+const TEXT_ERROR: u32 = 0xF3727F;
+const LYRIC_CARD_BG: u32 = 0x3B1720;
+const LYRIC_FURIGANA: u32 = 0xE0869A;
+
+pub struct MediaView {
+    media_rx: Receiver<Result<MediaState, String>>,
+    preferred_tx: Sender<Option<String>>,
+    result_tx: Sender<LookupResult>,
+    result_rx: Receiver<LookupResult>,
+    media: MediaState,
+    media_received_at: Option<Instant>,
+    key: String,
+    lyrics: Option<LyricDocument>,
+    status: String,
+    selected: Option<String>,
+    offset: i64,
+    show_hiragana: bool,
+    show_romaji: bool,
+    settings_open: bool,
+    source_open: bool,
+    pinned: bool,
+    imported: bool,
+    generation: u64,
+    settings: Settings,
+    settings_rx: Receiver<(Settings, LyricsCache)>,
+    save_tx: Sender<Settings>,
+    cache: LyricsCache,
+    cache_save_tx: Sender<LyricsCache>,
+    track_key: String,
+    restore_pin: bool,
+    focus_handle: gpui::FocusHandle,
+}
+
+impl MediaView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.bind_keys([
+            KeyBinding::new("tab", Tab, None),
+            KeyBinding::new("shift-tab", TabPrev, None),
+            KeyBinding::new("escape", CloseMenu, None),
+        ]);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let (media_tx, media_rx) = mpsc::channel();
+        let (preferred_tx, preferred_rx) = mpsc::channel::<Option<String>>();
+        std::thread::spawn(move || {
+            let mut preferred = None;
+            let mut monitor = None;
+            loop {
+                while let Ok(value) = preferred_rx.try_recv() {
+                    preferred = value;
+                }
+                if monitor.is_none() {
+                    monitor = MediaMonitor::new().ok();
+                }
+                let value = match &mut monitor {
+                    Some(monitor) => monitor.snapshot(preferred.as_deref()),
+                    None => Err("Media Windows belum tersedia".into()),
+                };
+                if media_tx.send(value).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let (result_tx, result_rx) = mpsc::channel();
+        let (settings_tx, settings_rx) = mpsc::channel();
+        let (save_tx, save_rx) = mpsc::channel::<Settings>();
+        let (cache_save_tx, cache_save_rx) = mpsc::channel::<LyricsCache>();
+        std::thread::spawn(move || {
+            let settings = Settings::load().unwrap_or_default();
+            let cache = LyricsCache::load();
+            let _ = settings_tx.send((settings, cache));
+            while let Ok(settings) = save_rx.recv() {
+                let _ = settings.save();
+            }
+        });
+        std::thread::spawn(move || {
+            while let Ok(cache) = cache_save_rx.recv() {
+                let _ = cache.save();
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        view.refresh();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            media_rx,
+            preferred_tx,
+            result_tx,
+            result_rx,
+            media: MediaState::default(),
+            media_received_at: None,
+            key: String::new(),
+            lyrics: None,
+            status: "Putar musik untuk menampilkan lirik.".into(),
+            selected: None,
+            offset: 0,
+            show_hiragana: true,
+            show_romaji: true,
+            settings_open: false,
+            source_open: false,
+            pinned: false,
+            imported: false,
+            generation: 0,
+            settings: Settings::default(),
+            settings_rx,
+            save_tx,
+            cache: LyricsCache::default(),
+            cache_save_tx,
+            track_key: String::new(),
+            restore_pin: false,
+            focus_handle,
+        }
+    }
+
+    fn save_settings(&self) {
+        let _ = self.save_tx.send(self.settings.clone());
+    }
+
+    fn save_cache(&self) {
+        let _ = self.cache_save_tx.send(self.cache.clone());
+    }
+
+    fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::window::set_always_on_top(window, !self.pinned) {
+            Ok(()) => self.pinned = !self.pinned,
+            Err(error) => self.status = error,
+        };
+        self.settings.always_on_top = self.pinned;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn select_source(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.selected = id.clone();
+        let _ = self.preferred_tx.send(id);
+        self.source_open = false;
+        cx.notify();
+    }
+
+    fn toggle_hiragana(&mut self, cx: &mut Context<Self>) {
+        self.show_hiragana = !self.show_hiragana;
+        self.settings.show_hiragana = self.show_hiragana;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn toggle_romaji(&mut self, cx: &mut Context<Self>) {
+        self.show_romaji = !self.show_romaji;
+        self.settings.show_romaji = self.show_romaji;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn set_romaji_mode(&mut self, mode: RomajiMode, cx: &mut Context<Self>) {
+        if self.settings.romaji_mode != mode {
+            self.settings.romaji_mode = mode;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn toggle_online(&mut self, cx: &mut Context<Self>) {
+        self.settings.online_enabled = !self.settings.online_enabled;
+        self.save_settings();
+        self.key.clear();
+        cx.notify();
+    }
+
+    fn adjust_offset(&mut self, delta: i64, cx: &mut Context<Self>) {
+        self.offset += delta;
+        self.settings
+            .offsets
+            .insert(self.track_key.clone(), self.offset);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.font_size = (self.settings.font_size + delta).clamp(20.0, 44.0);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn adjust_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = ((self.settings.bg_opacity + delta) * 100.0).round() / 100.0;
+        self.settings.bg_opacity = next.clamp(0.25, 1.0);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn reload_current_lyrics(&mut self, cx: &mut Context<Self>) {
+        if !self.track_key.is_empty() {
+            if self.cache.remove(&self.track_key) {
+                self.save_cache();
+            }
+            self.settings.imports.remove(&self.track_key);
+            self.save_settings();
+            self.imported = false;
+            self.key.clear();
+            self.settings_open = false;
+            cx.notify();
+        }
+    }
+
+    fn open_import_dialog(&self) {
+        let tx = self.result_tx.clone();
+        let generation = self.generation;
+        let track_key = self.track_key.clone();
+        std::thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Lyrics", &["lrc"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => {
+                        let document = lyrics::parse_lrc(&text);
+                        let _ = tx.send((generation, track_key, Some(text), Ok(Some(document))));
+                    }
+                    Err(error) => {
+                        let _ = tx.send((generation, track_key, None, Err(error.to_string())));
+                    }
+                }
+            }
+        });
+    }
+
+    fn refresh(&mut self) {
+        if let Ok((settings, cache)) = self.settings_rx.try_recv() {
+            self.show_romaji = settings.show_romaji;
+            self.show_hiragana = settings.show_hiragana;
+            self.restore_pin = settings.always_on_top;
+            self.settings = settings;
+            self.cache = cache;
+            self.key.clear();
+        }
+        while let Ok(result) = self.media_rx.try_recv() {
+            match result {
+                Ok(state) => {
+                    self.media_received_at = Some(Instant::now());
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| !state.sessions.iter().any(|session| &session.id == id))
+                    {
+                        self.selected = None;
+                        let _ = self.preferred_tx.send(None);
+                    }
+                    let session = state.selected.and_then(|i| state.sessions.get(i));
+                    let key = session
+                        .map(|s| {
+                            format!(
+                                "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                                s.id, s.title, s.artist, s.album
+                            )
+                        })
+                        .unwrap_or_default();
+                    if key != self.key {
+                        self.key = key.clone();
+                        self.lyrics = None;
+                        self.offset = 0;
+                        self.imported = false;
+                        self.generation = self.generation.wrapping_add(1);
+                        self.track_key = session
+                            .map(|s| Settings::track(&s.title, &s.artist, &s.album))
+                            .unwrap_or_default();
+                        self.offset = *self.settings.offsets.get(&self.track_key).unwrap_or(&0);
+                        if let Some(session) = session.filter(|s| !s.title.is_empty()) {
+                            if let Some(text) = self.settings.imports.get(&self.track_key) {
+                                let doc = lyrics::parse_lrc(text);
+                                self.lyrics = Some(doc);
+                                self.imported = true;
+                                self.status = "Lirik lokal".into();
+                                self.media = state;
+                                continue;
+                            }
+                            if let Some(cached) = self.cache.get_mut(&self.track_key) {
+                                let updated = cached.ensure_annotated();
+                                let doc = cached.clone();
+                                if updated {
+                                    self.save_cache();
+                                }
+                                self.status = status_label(&doc, true);
+                                self.lyrics = Some(doc);
+                                self.media = state;
+                                continue;
+                            }
+                            if !self.settings.online_enabled {
+                                self.status = "Pencarian online nonaktif.".into();
+                                self.media = state;
+                                continue;
+                            }
+                            self.status = "Mencari lirik…".into();
+                            let session = session.clone();
+                            let tx = self.result_tx.clone();
+                            let generation = self.generation;
+                            let track_key = self.track_key.clone();
+                            std::thread::spawn(move || {
+                                let result = lyrics::lookup(
+                                    &session.title,
+                                    &session.artist,
+                                    &session.album,
+                                    session.duration_ms.map(|ms| ms as f64 / 1000.0),
+                                );
+                                let _ = tx.send((generation, track_key, None, result));
+                            });
+                        } else {
+                            self.status = "Putar musik untuk menampilkan lirik.".into();
+                        }
+                    }
+                    self.media = state;
+                }
+                Err(error) => {
+                    self.status = error;
+                }
+            }
+        }
+        while let Ok((generation, track_key, raw_import, result)) = self.result_rx.try_recv() {
+            let imported = raw_import.is_some();
+            if !imported
+                && let Ok(Some(document)) = &result
+                && !track_key.is_empty()
+            {
+                self.cache.insert(track_key.clone(), document.clone());
+                self.save_cache();
+            }
+            if generation != self.generation || (self.imported && !imported) {
+                continue;
+            }
+            if imported {
+                self.imported = true;
+                if let Some(text) = raw_import {
+                    self.settings.imports.insert(self.track_key.clone(), text);
+                    self.save_settings();
+                }
+            }
+            match result {
+                Ok(Some(document)) => {
+                    self.status = status_label(&document, false);
+                    self.lyrics = Some(document);
+                }
+                Ok(None) => self.status = "Lirik belum ditemukan. Impor .lrc lewat Atur.".into(),
+                Err(_) => {
+                    self.status = "Lirik gagal dimuat. Coba Muat ulang atau Impor .lrc.".into()
+                }
+            }
+        }
+    }
+}
+
+fn status_label(document: &LyricDocument, from_cache: bool) -> String {
+    if document.instrumental {
+        return "Lagu instrumental.".into();
+    }
+    let base = if document.synced {
+        "Tersinkron"
+    } else {
+        "Tanpa sinkronisasi"
+    };
+    if from_cache {
+        format!("{base} (cache)")
+    } else if !document.source.is_empty() {
+        format!("{base} ({})", document.source)
+    } else {
+        base.into()
+    }
+}
+
+fn friendly_source(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("spotify") {
+        "Spotify".into()
+    } else if lower.contains("msedge") {
+        "Edge".into()
+    } else if lower.contains("chrome") {
+        "Chrome".into()
+    } else if lower.contains("firefox") {
+        "Firefox".into()
+    } else if lower.contains("vlc") {
+        "VLC".into()
+    } else if lower.contains("foobar") {
+        "foobar2000".into()
+    } else if lower.contains("musicbee") {
+        "MusicBee".into()
+    } else if raw.is_empty() {
+        "Otomatis".into()
+    } else {
+        let base = raw.rsplit('!').next().unwrap_or(raw);
+        base.strip_suffix(".exe").unwrap_or(base).to_owned()
+    }
+}
+
+fn clock(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn ghost_pill<F>(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    open: bool,
+    cx: &mut Context<MediaView>,
+    on_activate: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut MediaView, &mut Window, &mut Context<MediaView>) + Clone + 'static,
+{
+    let on_key = on_activate.clone();
+    div()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .cursor_pointer()
+        .rounded_full()
+        .px_2p5()
+        .py_1()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(if active {
+            rgb(ACCENT_GREEN)
+        } else if open {
+            rgba(0xFFFFFF22)
+        } else {
+            rgba(0x00000000)
+        })
+        .text_color(rgb(if active {
+            0x000000
+        } else if open {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        }))
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.bg(rgba(0xFFFFFF18)).text_color(rgb(TEXT_PRIMARY))
+            }
+        })
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    on_key(this, window, cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_activate(this, window, cx);
+        }))
+}
+
+fn setting_pill<F>(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    cx: &mut Context<MediaView>,
+    on_activate: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut MediaView, &mut Window, &mut Context<MediaView>) + Clone + 'static,
+{
+    let on_key = on_activate.clone();
+    div()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .cursor_pointer()
+        .rounded_full()
+        .px_3()
+        .py_1()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(rgb(if active { ACCENT_GREEN } else { BG_PILL }))
+        .text_color(rgb(if active { 0x000000 } else { TEXT_PRIMARY }))
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.bg(rgb(BG_PILL_HOVER))
+            }
+        })
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    on_key(this, window, cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_activate(this, window, cx);
+        }))
+}
+
+fn interactive_row<F>(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    cx: &mut Context<MediaView>,
+    on_activate: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut MediaView, &mut Window, &mut Context<MediaView>) + Clone + 'static,
+{
+    let on_key = on_activate.clone();
+    div()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .cursor_pointer()
+        .rounded(px(8.0))
+        .px_3()
+        .py_1p5()
+        .text_size(px(12.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .font_weight(if active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(rgb(if active { BG_PILL } else { BG_PANEL }))
+        .text_color(rgb(if active {
+            TEXT_PRIMARY
+        } else {
+            TEXT_NEAR_WHITE
+        }))
+        .hover(|style| style.bg(rgb(BG_PILL_HOVER)))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    on_key(this, window, cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_activate(this, window, cx);
+        }))
+}
+
+fn group_title(label: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_SECONDARY))
+        .child(label)
+}
+
+impl Render for MediaView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.restore_pin {
+            self.restore_pin = false;
+            if crate::window::set_always_on_top(window, true).is_ok() {
+                self.pinned = true;
+            }
+        }
+        let session = self.media.selected.and_then(|i| self.media.sessions.get(i));
+        let title = session
+            .map(|s| s.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Media Presence".into());
+        let artist = session
+            .map(|s| s.artist.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let source_label = format!(
+            "{} ▾",
+            session
+                .map(|s| friendly_source(&s.source))
+                .unwrap_or_else(|| "Otomatis".into())
+        );
+        let playing = session.is_some_and(|s| s.playing);
+        let duration = session.and_then(|s| s.duration_ms);
+        let raw_position = session.and_then(|s| s.position_ms);
+        let position = match raw_position {
+            Some(base) => {
+                let elapsed = if playing {
+                    self.media_received_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0)
+                        .min(1000)
+                } else {
+                    0
+                };
+                let estimated = base.saturating_add(elapsed);
+                match duration {
+                    Some(d) if d > 0 => estimated.min(d),
+                    _ => estimated,
+                }
+            }
+            None => 0,
+        };
+
+        let reading_mode = self
+            .lyrics
+            .as_ref()
+            .is_some_and(|doc| !doc.instrumental && (!doc.synced || raw_position.is_none()));
+        let reading_text = self
+            .lyrics
+            .as_ref()
+            .map(|doc| {
+                doc.lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let mut active_text = String::new();
+        let mut active_tokens: Vec<japanese::JapaneseToken> = Vec::new();
+        let mut next_text = String::new();
+        if let Some(doc) = &self.lyrics
+            && !doc.instrumental
+        {
+            let index = if doc.synced && raw_position.is_some() {
+                lyrics::active_index(doc, position as i64, self.offset).unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(line) = doc.lines.get(index) {
+                active_text = line.text.clone();
+                active_tokens = line.tokens.clone();
+            }
+            next_text = doc
+                .lines
+                .get(index + 1)
+                .map(|l| l.text.clone())
+                .unwrap_or_default();
+        }
+
+        let bg_opacity = self.settings.bg_opacity.clamp(0.25, 1.0);
+        let card_opacity = (bg_opacity + 0.08).clamp(0.42, 0.96);
+
+        let main_size = self.settings.font_size.clamp(20.0, 44.0);
+        let furigana_size = (main_size * 0.42).clamp(10.0, 15.0);
+        let romaji_size = (main_size * 0.43).clamp(11.0, 15.0);
+        let romaji_slot_h = (romaji_size * 1.35).ceil();
+
+        let line_has_japanese = japanese::has_japanese(&active_text);
+        let romaji_mode = self.settings.romaji_mode;
+        let display_tokens = match romaji_mode {
+            RomajiMode::Word => active_tokens,
+            RomajiMode::Mora => japanese::to_mora_tokens(&active_tokens),
+        };
+        let token_gap = match romaji_mode {
+            RomajiMode::Word => 10.0,
+            RomajiMode::Mora => 7.0,
+        };
+        let show_token_romaji = self.show_romaji && line_has_japanese;
+
+        let mut words = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .items_end()
+            .gap_x(px(token_gap))
+            .gap_y(px(12.0));
+        for token in display_tokens {
+            let furigana = if self.show_hiragana {
+                match romaji_mode {
+                    RomajiMode::Word => token.furigana().map(str::to_owned),
+                    RomajiMode::Mora => token.spaced_furigana(),
+                }
+            } else {
+                None
+            };
+            let romaji_text = if show_token_romaji {
+                token.romaji
+            } else {
+                String::new()
+            };
+            words = words.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .when_some(furigana, |col, reading| {
+                        col.child(
+                            div()
+                                .mb(px(2.0))
+                                .text_size(px(furigana_size))
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(gpui::relative(1.2))
+                                .text_color(rgb(LYRIC_FURIGANA))
+                                .child(reading),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(main_size))
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(gpui::relative(1.2))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(token.surface),
+                    )
+                    .when(show_token_romaji, |col| {
+                        col.child(
+                            div()
+                                .mt(px(5.0))
+                                .h(px(romaji_slot_h))
+                                .text_size(px(romaji_size))
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(gpui::relative(1.2))
+                                .text_color(rgba(0xFFFFFFAD))
+                                .child(romaji_text),
+                        )
+                    }),
+            );
+        }
+
+        let is_error = self.status.contains("gagal") || self.status.contains("belum tersedia");
+        let popover_open = self.source_open || self.settings_open;
+
+        div()
+            .id("media-view")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &Tab, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &TabPrev, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &CloseMenu, _, cx| {
+                this.source_open = false;
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .relative()
+            .size_full()
+            .rounded(px(14.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(0xFFFFFF14))
+            .flex()
+            .flex_col()
+            .bg(rgb(BG_BASE).alpha(bg_opacity))
+            .text_color(rgb(TEXT_PRIMARY))
+            .child(
+                div()
+                    .h(px(44.0))
+                    .pl_4()
+                    .pr_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("titlebar-drag")
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(rgb(
+                                if playing { ACCENT_GREEN } else { 0x535353 },
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .when(!artist.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .truncate()
+                                                .child(artist),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                ghost_pill(
+                                    "source-menu",
+                                    false,
+                                    self.source_open,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.source_open = !this.source_open;
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    },
+                                )
+                                .child(source_label),
+                            )
+                            .child(
+                                ghost_pill("pin", self.pinned, false, cx, |this, window, cx| {
+                                    this.toggle_pin(window, cx);
+                                })
+                                .child(if self.pinned { "Disematkan" } else { "Semat" }),
+                            )
+                            .child(
+                                ghost_pill(
+                                    "settings",
+                                    false,
+                                    self.settings_open,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.settings_open = !this.settings_open;
+                                        this.source_open = false;
+                                        cx.notify();
+                                    },
+                                )
+                                .child("Atur"),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(rgba(0xFFFFFF1F)))
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(gpui::Role::Button)
+                                    .cursor_pointer()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgba(0xFFFFFF1C)).text_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(gpui::Role::Button)
+                                    .cursor_pointer()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(TEXT_PRIMARY)))
+                                    .on_click(|_, window, _| window.remove_window())
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .when(reading_mode, |el| {
+                el.child(
+                    div()
+                        .id("reading")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .mx_5()
+                        .my_2()
+                        .p_5()
+                        .rounded(px(14.0))
+                        .bg(rgb(BG_SURFACE).alpha(card_opacity))
+                        .text_size(px(17.0))
+                        .line_height(gpui::relative(1.65))
+                        .text_color(rgb(TEXT_NEAR_WHITE))
+                        .child(reading_text),
+                )
+            })
+            .when(!reading_mode, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .px_6()
+                        .pt_2()
+                        .pb_3()
+                        .gap_4()
+                        .when(active_text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(if is_error {
+                                        TEXT_ERROR
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }))
+                                    .text_center()
+                                    .child(self.status.clone()),
+                            )
+                        })
+                        .when(!active_text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(616.0))
+                                    .rounded(px(14.0))
+                                    .bg(rgb(LYRIC_CARD_BG).alpha(card_opacity))
+                                    .shadow_lg()
+                                    .px_7()
+                                    .py_6()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(words),
+                            )
+                            .when(!next_text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .max_w(px(560.0))
+                                        .text_size(px(13.5))
+                                        .text_color(rgba(0xFFFFFF75))
+                                        .text_center()
+                                        .truncate()
+                                        .child(next_text),
+                                )
+                            })
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .h(px(30.0))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .text_color(if is_error {
+                                rgb(TEXT_ERROR)
+                            } else {
+                                rgba(0xFFFFFF7A)
+                            })
+                            .truncate()
+                            .child(self.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgba(0xFFFFFF7A))
+                            .child(match duration {
+                                Some(d) => format!("{} / {}", clock(position), clock(d)),
+                                None => clock(position),
+                            }),
+                    ),
+            )
+            .when_some(duration.filter(|d| *d > 0), |el, duration| {
+                let progress = (position as f32 / duration as f32).clamp(0.0, 1.0);
+                el.child(
+                    div()
+                        .h(px(2.5))
+                        .w_full()
+                        .bg(rgba(0xFFFFFF18))
+                        .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT_GREEN))),
+                )
+            })
+            .when(popover_open, |el| {
+                el.child(
+                    div()
+                        .id("popover-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.source_open = false;
+                                this.settings_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when(self.source_open, |el| {
+                let mut panel = div()
+                    .id("source-popover")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .top(px(48.0))
+                    .right(px(12.0))
+                    .w(px(268.0))
+                    .p_3()
+                    .rounded(px(12.0))
+                    .bg(rgba(0x202020F5))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF14))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(group_title("Sumber media"))
+                    .child(
+                        interactive_row(
+                            "source-auto",
+                            self.selected.is_none(),
+                            cx,
+                            |this, _, cx| {
+                                this.select_source(None, cx);
+                            },
+                        )
+                        .child("Otomatis")
+                        .when(self.selected.is_none(), |row| {
+                            row.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT_GREEN)))
+                        }),
+                    );
+                for (i, item) in self.media.sessions.iter().enumerate() {
+                    let id = item.id.clone();
+                    let is_selected = self.selected.as_deref() == Some(id.as_str());
+                    let label = format!("{} — {}", friendly_source(&item.source), item.title);
+                    panel = panel.child(
+                        interactive_row(("source", i), is_selected, cx, move |this, _, cx| {
+                            this.select_source(Some(id.clone()), cx);
+                        })
+                        .child(div().min_w_0().truncate().child(label))
+                        .when(is_selected, |row| {
+                            row.child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(ACCENT_GREEN)),
+                            )
+                        }),
+                    );
+                }
+                el.child(panel)
+            })
+            .when(self.settings_open, |el| {
+                let opacity_pct = (bg_opacity * 100.0).round() as i32;
+                el.child(
+                    div()
+                        .id("settings-popover")
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .top(px(48.0))
+                        .right(px(12.0))
+                        .w(px(300.0))
+                        .p_3p5()
+                        .rounded(px(12.0))
+                        .bg(rgba(0x202020F5))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF14))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(group_title("Tampilan lirik"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            setting_pill(
+                                                "hiragana",
+                                                self.show_hiragana,
+                                                cx,
+                                                |this, _, cx| this.toggle_hiragana(cx),
+                                            )
+                                            .child("Furigana"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "romaji",
+                                                self.show_romaji,
+                                                cx,
+                                                |this, _, cx| this.toggle_romaji(cx),
+                                            )
+                                            .child("Romaji"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    setting_pill(
+                                                        "font-minus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_font_size(-2.0, cx)
+                                                        },
+                                                    )
+                                                    .child("A−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(TEXT_SECONDARY))
+                                                        .child(format!("{}px", main_size as i32)),
+                                                )
+                                                .child(
+                                                    setting_pill(
+                                                        "font-plus",
+                                                        false,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.adjust_font_size(2.0, cx)
+                                                        },
+                                                    )
+                                                    .child("A+"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(group_title("Ejaan romaji"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            setting_pill(
+                                                "mode-word",
+                                                romaji_mode == RomajiMode::Word,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_romaji_mode(RomajiMode::Word, cx)
+                                                },
+                                            )
+                                            .child("Per kata"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "mode-mora",
+                                                romaji_mode == RomajiMode::Mora,
+                                                cx,
+                                                |this, _, cx| {
+                                                    this.set_romaji_mode(RomajiMode::Mora, cx)
+                                                },
+                                            )
+                                            .child("Per suku kata"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(group_title("Opasitas latar"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            setting_pill(
+                                                "opacity-minus",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.adjust_opacity(-0.10, cx),
+                                            )
+                                            .child("−"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(38.0))
+                                                .text_center()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .child(format!("{opacity_pct}%")),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "opacity-plus",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.adjust_opacity(0.10, cx),
+                                            )
+                                            .child("+"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(group_title("Offset sinkronisasi"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            setting_pill(
+                                                "offset-minus",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.adjust_offset(-100, cx),
+                                            )
+                                            .child("−100ms"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .child(format!("{:+}ms", self.offset)),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "offset-plus",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.adjust_offset(100, cx),
+                                            )
+                                            .child("+100ms"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(group_title("Sumber lirik"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            setting_pill(
+                                                "online",
+                                                self.settings.online_enabled,
+                                                cx,
+                                                |this, _, cx| this.toggle_online(cx),
+                                            )
+                                            .child("Pencarian online"),
+                                        )
+                                        .child(
+                                            setting_pill("import-lrc", false, cx, |this, _, _| {
+                                                this.open_import_dialog();
+                                            })
+                                            .child("Impor .lrc"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "reload-lyrics",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.reload_current_lyrics(cx),
+                                            )
+                                            .child("Muat ulang"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+    }
+}
