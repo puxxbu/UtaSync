@@ -102,6 +102,16 @@ impl LyricsCache {
         self.evict_if_needed(MAX_CACHE_ENTRIES);
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
     pub fn remove(&mut self, key: &str) -> bool {
         self.entries.remove(key).is_some()
     }
@@ -284,6 +294,39 @@ pub fn active_index(document: &LyricDocument, position_ms: i64, offset_ms: i64) 
         .rposition(|line| line.time_ms.is_some_and(|time| time <= adjusted))
 }
 
+// LRC usually records only line start times. After a long gap, keep the
+// previous line visible briefly before preparing the next line.
+pub fn display_indices(
+    document: &LyricDocument,
+    position_ms: i64,
+    offset_ms: i64,
+) -> (Option<usize>, Option<usize>) {
+    let adjusted = position_ms.saturating_add(offset_ms);
+    let current = active_index(document, position_ms, offset_ms);
+    let next = match current {
+        Some(index) => ((index + 1)..document.lines.len())
+            .find(|&i| !document.lines[i].text.trim().is_empty()),
+        None => (0..document.lines.len()).find(|&i| !document.lines[i].text.trim().is_empty()),
+    };
+    let Some(index) = current else {
+        return (None, next);
+    };
+    let line = &document.lines[index];
+    let long_pause = line.text.trim().is_empty()
+        || next
+            .and_then(|i| document.lines[i].time_ms)
+            .zip(line.time_ms)
+            .is_some_and(|(next_time, start)| {
+                next_time.saturating_sub(start) >= 12_000
+                    && adjusted.saturating_sub(start) >= 8_000
+            });
+    if long_pause {
+        (None, next)
+    } else {
+        (Some(index), next)
+    }
+}
+
 /// Executes the free/open-source multi-provider waterfall:
 /// - Japanese / Asian tracks: LRCLIB -> NetEase -> PetitLyrics -> Kugou
 /// - Global / Western tracks: LRCLIB -> NetEase -> Kugou
@@ -359,6 +402,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepares_next_line_during_long_and_explicit_gaps() {
+        let lyrics = parse_lrc("[00:05.00]First\n[00:25.00]Next\n[00:30.00]\n[00:40.00]Last");
+        assert_eq!(display_indices(&lyrics, 0, 0), (None, Some(0)));
+        assert_eq!(display_indices(&lyrics, 12_999, 0), (Some(0), Some(1)));
+        assert_eq!(display_indices(&lyrics, 13_000, 0), (None, Some(1)));
+        assert_eq!(display_indices(&lyrics, 24_000, 1_000), (Some(1), Some(3)));
+        assert_eq!(display_indices(&lyrics, 30_000, 0), (None, Some(3)));
+        assert_eq!(display_indices(&lyrics, 40_000, 0), (Some(3), None));
+    }
+
+    #[test]
     fn parses_multiple_timestamps_and_applies_offset() {
         let lyrics =
             parse_lrc("\u{feff}[offset:500]\r\n[00:02.00][00:01.0]Hello\r\n[00:03.000]World");
@@ -413,7 +467,10 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         cache.save_to(&path).unwrap();
         let loaded = LyricsCache::load_from(&path).unwrap();
-        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.len(), 1);
+        let mut loaded = loaded;
+        assert_eq!(loaded.clear(), 1);
+        assert_eq!(loaded.len(), 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(path.parent().unwrap());
     }

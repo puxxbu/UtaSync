@@ -3,6 +3,7 @@ mod lyrics;
 mod media;
 mod providers;
 mod settings;
+mod study;
 mod ui;
 mod window;
 

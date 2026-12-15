@@ -94,6 +94,15 @@ pub struct MediaView {
     track_key: String,
     restore_pin: bool,
     focus_handle: gpui::FocusHandle,
+    study_open: bool,
+    study_select: bool,
+    study_items: Vec<crate::study::StudyEntry>,
+    study_tokens: Vec<japanese::JapaneseToken>,
+    study_context: Option<crate::study::StudyContext>,
+    pointer_inside: bool,
+    pointer_left_at: Option<Instant>,
+    border_hidden: Option<bool>,
+    original_resize: Option<bool>,
 }
 
 impl MediaView {
@@ -193,14 +202,29 @@ impl MediaView {
             track_key: String::new(),
             restore_pin: false,
             focus_handle,
+            study_open: false,
+            study_select: false,
+            study_items: Vec::new(),
+            study_tokens: Vec::new(),
+            study_context: None,
+            pointer_inside: false,
+            pointer_left_at: Some(Instant::now()),
+            border_hidden: None,
+            original_resize: None,
         }
     }
 
     fn is_actively_playing(&self) -> bool {
-        self.media
-            .selected
-            .and_then(|i| self.media.sessions.get(i))
-            .is_some_and(|session| session.playing)
+        let synced = self
+            .lyrics
+            .as_ref()
+            .is_some_and(|doc| doc.synced && !doc.instrumental);
+        synced
+            && self
+                .media
+                .selected
+                .and_then(|i| self.media.sessions.get(i))
+                .is_some_and(|session| session.playing)
     }
 
     fn save_settings(&self) {
@@ -312,6 +336,21 @@ impl MediaView {
             self.settings_open = false;
             cx.notify();
         }
+    }
+
+    fn clear_all_cache(&mut self, cx: &mut Context<Self>) {
+        let removed = self.cache.clear();
+        self.save_cache();
+        self.settings_open = false;
+        if removed == 0 {
+            self.status = "Lyrics cache is already empty.".into();
+        } else {
+            self.status = format!("Cache cleared ({removed} songs).");
+            if !self.imported && !self.track_key.is_empty() {
+                self.key.clear();
+            }
+        }
+        cx.notify();
     }
 
     fn open_import_dialog(&self) {
@@ -664,6 +703,99 @@ fn group_title(label: &'static str) -> gpui::Div {
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_token_row(
+    line_text: &str,
+    tokens: &[japanese::JapaneseToken],
+    romaji_mode: RomajiMode,
+    show_hiragana: bool,
+    show_romaji: bool,
+    main_size: f32,
+    furigana_color: u32,
+    centered: bool,
+) -> gpui::Div {
+    let furigana_size = (main_size * 0.44).clamp(9.5, 15.0);
+    let romaji_size = (main_size * 0.45).clamp(10.0, 15.0);
+    let romaji_slot_h = (romaji_size * 1.35).ceil();
+    let line_has_japanese = japanese::has_japanese(line_text);
+    let display_tokens = match romaji_mode {
+        RomajiMode::Word => tokens.to_vec(),
+        RomajiMode::Mora => japanese::to_mora_tokens(tokens),
+    };
+    let token_gap = match romaji_mode {
+        RomajiMode::Word => (main_size * 0.34).clamp(6.0, 11.0),
+        RomajiMode::Mora => (main_size * 0.24).clamp(4.0, 7.5),
+    };
+    let show_token_romaji = show_romaji && line_has_japanese;
+
+    let mut row = div()
+        .relative()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_x(px(token_gap))
+        .gap_y(px(if centered { 12.0 } else { 8.0 }));
+    row = if centered {
+        row.justify_center()
+    } else {
+        row.justify_start()
+    };
+
+    for token in display_tokens {
+        let furigana = if show_hiragana {
+            match romaji_mode {
+                RomajiMode::Word => token.furigana().map(str::to_owned),
+                RomajiMode::Mora => token.spaced_furigana(),
+            }
+        } else {
+            None
+        };
+        let romaji_text = if show_token_romaji {
+            token.romaji
+        } else {
+            String::new()
+        };
+        row = row.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .when_some(furigana, |col, reading| {
+                    col.child(
+                        div()
+                            .mb(px(2.0))
+                            .text_size(px(furigana_size))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(gpui::relative(1.2))
+                            .text_color(rgb(furigana_color))
+                            .child(reading),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(main_size))
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(gpui::relative(1.2))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .child(token.surface),
+                )
+                .when(show_token_romaji, |col| {
+                    col.child(
+                        div()
+                            .mt(px(4.0))
+                            .h(px(romaji_slot_h))
+                            .text_size(px(romaji_size))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(gpui::relative(1.2))
+                            .text_color(rgba(0xFFFFFFAD))
+                            .child(romaji_text),
+                    )
+                }),
+        );
+    }
+    row
+}
+
 impl Render for MediaView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.restore_pin {
@@ -713,17 +845,19 @@ impl Render for MediaView {
             .lyrics
             .as_ref()
             .is_some_and(|doc| !doc.instrumental && (!doc.synced || raw_position.is_none()));
-        let reading_text = self
-            .lyrics
-            .as_ref()
-            .map(|doc| {
-                doc.lines
-                    .iter()
-                    .map(|line| line.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
+        let reading_lines: Vec<(String, Vec<japanese::JapaneseToken>)> = if reading_mode {
+            self.lyrics
+                .as_ref()
+                .map(|doc| {
+                    doc.lines
+                        .iter()
+                        .map(|line| (line.text.clone(), line.tokens.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut active_index: Option<usize> = None;
         let mut prev_text = String::new();
@@ -732,16 +866,22 @@ impl Render for MediaView {
         let mut next_text = String::new();
         let mut next_tokens: Vec<japanese::JapaneseToken> = Vec::new();
         let mut next_anticipation: f32 = 0.0;
+        let mut instrumental_gap = false;
 
         if let Some(doc) = &self.lyrics
             && !doc.instrumental
         {
-            let index = if doc.synced && raw_position.is_some() {
-                lyrics::active_index(doc, position as i64, self.offset).unwrap_or(0)
+            let (current, upcoming) = if doc.synced && raw_position.is_some() {
+                lyrics::display_indices(doc, position as i64, self.offset)
             } else {
-                0
+                (Some(0), Some(1))
             };
-            if let Some(line) = doc.lines.get(index) {
+            instrumental_gap = doc.synced && raw_position.is_some() && current.is_none();
+            if let Some(next) = upcoming.and_then(|index| doc.lines.get(index)) {
+                next_text = next.text.clone();
+                next_tokens = next.tokens.clone();
+            }
+            if let Some((index, line)) = current.and_then(|i| doc.lines.get(i).map(|line| (i, line))) {
                 active_index = Some(index);
                 active_text = line.text.clone();
                 active_tokens = line.tokens.clone();
@@ -752,11 +892,7 @@ impl Render for MediaView {
                         .map(|l| l.text.clone())
                         .unwrap_or_default();
                 }
-                let next_line = doc.lines.get(index + 1);
-                if let Some(next) = next_line {
-                    next_text = next.text.clone();
-                    next_tokens = next.tokens.clone();
-                }
+                let next_line = upcoming.and_then(|i| doc.lines.get(i));
 
                 if doc.synced && raw_position.is_some() {
                     let adjusted = (position as i64).saturating_add(self.offset);
@@ -783,11 +919,6 @@ impl Render for MediaView {
         let palette = lyric_palette(self.settings.lyric_style, card_opacity);
 
         let main_size = self.settings.font_size.clamp(20.0, 44.0);
-        let furigana_size = (main_size * 0.42).clamp(10.0, 15.0);
-        let romaji_size = (main_size * 0.43).clamp(11.0, 15.0);
-        let romaji_slot_h = (romaji_size * 1.35).ceil();
-
-        let line_has_japanese = japanese::has_japanese(&active_text);
         let romaji_mode = self.settings.romaji_mode;
         let next_romaji = if self.show_romaji && !next_text.is_empty() {
             japanese::format_romaji_preview(
@@ -798,104 +929,69 @@ impl Render for MediaView {
         } else {
             String::new()
         };
-        let display_tokens = match romaji_mode {
-            RomajiMode::Word => active_tokens,
-            RomajiMode::Mora => japanese::to_mora_tokens(&active_tokens),
-        };
-        let token_gap = match romaji_mode {
-            RomajiMode::Word => 10.0,
-            RomajiMode::Mora => 7.0,
-        };
-        let show_token_romaji = self.show_romaji && line_has_japanese;
 
-        let mut words = div()
-            .relative()
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .items_end()
-            .gap_x(px(token_gap))
-            .gap_y(px(12.0));
-        for token in display_tokens {
-            let furigana = if self.show_hiragana {
-                match romaji_mode {
-                    RomajiMode::Word => token.furigana().map(str::to_owned),
-                    RomajiMode::Mora => token.spaced_furigana(),
-                }
-            } else {
-                None
-            };
-            let romaji_text = if show_token_romaji {
-                token.romaji
-            } else {
-                String::new()
-            };
-            words = words.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .when_some(furigana, |col, reading| {
-                        col.child(
-                            div()
-                                .mb(px(2.0))
-                                .text_size(px(furigana_size))
-                                .font_weight(FontWeight::MEDIUM)
-                                .line_height(gpui::relative(1.2))
-                                .text_color(rgb(palette.furigana))
-                                .child(reading),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(main_size))
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(gpui::relative(1.2))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(token.surface),
-                    )
-                    .when(show_token_romaji, |col| {
-                        col.child(
-                            div()
-                                .mt(px(5.0))
-                                .h(px(romaji_slot_h))
-                                .text_size(px(romaji_size))
-                                .font_weight(FontWeight::MEDIUM)
-                                .line_height(gpui::relative(1.2))
-                                .text_color(rgba(0xFFFFFFAD))
-                                .child(romaji_text),
-                        )
-                    }),
-            );
-        }
+        let words = render_token_row(
+            &active_text,
+            &active_tokens,
+            romaji_mode,
+            self.show_hiragana,
+            self.show_romaji,
+            main_size,
+            palette.furigana,
+            true,
+        );
+
+        let study_tokens = active_tokens.clone();
+        let study_context = crate::study::StudyContext {
+            line: active_text.clone(),
+            title: session.map(|s| s.title.clone()).unwrap_or_default(),
+            artist: session.map(|s| s.artist.clone()).unwrap_or_default(),
+            timestamp_ms: active_index.and_then(|i| self.lyrics.as_ref()?.lines.get(i)?.time_ms),
+        };
 
         let is_error = self.status.contains("Failed") || self.status.contains("unavailable");
-        let popover_open = self.source_open || self.settings_open;
+        let popover_open = self.source_open || self.settings_open || self.study_open || self.study_select;
+        let hide_controls = self.settings.auto_hide && !self.pointer_inside && !popover_open
+            && self.pointer_left_at.is_some_and(|left| left.elapsed() >= Duration::from_secs(2));
+        if self.border_hidden != Some(hide_controls) {
+            if let Err(error) = crate::window::set_border_hidden(window, hide_controls, &mut self.original_resize) {
+                eprintln!("Could not update window border: {error}");
+            }
+            self.border_hidden = Some(hide_controls);
+        }
         let next_alpha = (0.46 + next_anticipation * 0.36).clamp(0.46, 0.85);
 
         div()
             .id("media-view")
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.pointer_inside = *hovered;
+                this.pointer_left_at = if *hovered { None } else { Some(Instant::now()) };
+                cx.notify();
+            }))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &Tab, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &TabPrev, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &CloseMenu, _, cx| {
                 this.source_open = false;
                 this.settings_open = false;
+                this.study_open = false;
+                this.study_select = false;
                 cx.notify();
             }))
             .relative()
             .size_full()
             .rounded(px(14.0))
             .overflow_hidden()
-            .when(bg_opacity >= 0.05, |el| {
+            .when(!hide_controls && bg_opacity >= 0.05, |el| {
                 el.border_1()
                     .border_color(rgb(0xFFFFFF).alpha((bg_opacity * 0.09).clamp(0.03, 0.09)))
             })
             .flex()
             .flex_col()
-            .bg(rgb(BG_BASE).alpha(bg_opacity))
+            .bg(rgb(BG_BASE).alpha(if hide_controls { 0.0 } else { bg_opacity }))
             .text_color(rgb(TEXT_PRIMARY))
-            .child(
+            .when(!hide_controls, |el| el.child(
                 div()
                     .h(px(44.0))
                     .pl_4()
@@ -963,6 +1059,15 @@ impl Render for MediaView {
                                 .child(source_label),
                             )
                             .child(
+                                ghost_pill("study", false, self.study_open, cx, |this, _, cx| {
+                                    match crate::study::load() {
+                                        Ok(items) => { this.study_items = items; this.study_open = true; this.study_select = false; this.settings_open = false; this.source_open = false; }
+                                        Err(error) => this.status = format!("Failed to load study list: {error}"),
+                                    }
+                                    cx.notify();
+                                }).child("Study"),
+                            )
+                            .child(
                                 ghost_pill("pin", self.pinned, false, cx, |this, window, cx| {
                                     this.toggle_pin(window, cx);
                                 })
@@ -1024,23 +1129,54 @@ impl Render for MediaView {
                                     .child("×"),
                             ),
                     ),
-            )
-            .when(reading_mode, |el| {
+            ))
+            .when_some(duration.filter(|d| *d > 0 && !hide_controls), |el, duration| {
+                let progress = (position as f32 / duration as f32).clamp(0.0, 1.0);
                 el.child(
                     div()
-                        .id("reading")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .mx_5()
-                        .my_2()
-                        .p_5()
-                        .rounded(px(14.0))
-                        .bg(rgb(BG_SURFACE).alpha(card_opacity.max(0.2)))
-                        .text_size(px(17.0))
-                        .line_height(gpui::relative(1.65))
-                        .text_color(rgb(TEXT_NEAR_WHITE))
-                        .child(reading_text),
+                        .h(px(2.5))
+                        .w_full()
+                        .bg(rgba(0xFFFFFF18))
+                        .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT_GREEN))),
                 )
+            })
+            .when(reading_mode, |el| {
+                let read_size = (main_size * 0.68).clamp(15.0, 24.0);
+                let mut list = div()
+                    .id("reading")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .mx_5()
+                    .my_2()
+                    .p_5()
+                    .rounded(px(14.0))
+                    .bg(if card_opacity >= 0.05 {
+                        palette.card_bg
+                    } else {
+                        rgb(BG_SURFACE).alpha(0.0)
+                    })
+                    .when_some(palette.card_border, |card, border| {
+                        card.border_1().border_color(border)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_4();
+                for (text, tokens) in reading_lines {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    list = list.child(render_token_row(
+                        &text,
+                        &tokens,
+                        romaji_mode,
+                        self.show_hiragana,
+                        self.show_romaji,
+                        read_size,
+                        palette.furigana,
+                        false,
+                    ));
+                }
+                el.child(list)
             })
             .when(!reading_mode, |el| {
                 el.child(
@@ -1054,7 +1190,7 @@ impl Render for MediaView {
                         .pt_1()
                         .pb_2()
                         .gap_3()
-                        .when(active_text.is_empty(), |el| {
+                        .when(active_text.is_empty() && !instrumental_gap, |el| {
                             el.child(
                                 div()
                                     .text_size(px(14.0))
@@ -1066,6 +1202,14 @@ impl Render for MediaView {
                                     .text_center()
                                     .child(self.status.clone()),
                             )
+                        })
+                        .when(instrumental_gap, |el| {
+                            el.child(div().text_size(px(14.0)).text_color(rgb(TEXT_SECONDARY)).child("Instrumental"))
+                                .when(!next_text.is_empty(), |el| {
+                                    el.child(div().text_size(px(12.0)).text_color(rgb(TEXT_SECONDARY)).child("Up next"))
+                                        .child(div().max_w(px(560.0)).text_size(px(20.0)).text_color(rgb(TEXT_PRIMARY)).text_center().child(next_text.clone()))
+                                        .when(!next_romaji.is_empty(), |el| el.child(div().text_size(px(13.0)).text_color(rgb(TEXT_SECONDARY)).text_center().child(next_romaji.clone())))
+                                })
                         })
                         .when(!active_text.is_empty(), |el| {
                             let mut lyric_card = div()
@@ -1099,7 +1243,7 @@ impl Render for MediaView {
                                 lyric_card.child(words)
                             };
 
-                            el.when(!prev_text.is_empty(), |stage| {
+                            el.when(!hide_controls && !prev_text.is_empty(), |stage| {
                                 let prev = div()
                                     .relative()
                                     .max_w(px(540.0))
@@ -1124,7 +1268,15 @@ impl Render for MediaView {
                                 }
                             })
                             .child(lyric_card)
-                            .when(!next_text.is_empty(), |stage| {
+                            .when(!hide_controls, |el| el.child(ghost_pill("save-lyric", false, false, cx, move |this, _, cx| {
+                                this.study_tokens = study_tokens.clone();
+                                this.study_context = Some(study_context.clone());
+                                this.study_select = true;
+                                this.settings_open = false;
+                                this.source_open = false;
+                                cx.notify();
+                            }).child("Save for study")))
+                            .when(!hide_controls && !next_text.is_empty(), |stage| {
                                 let next = div()
                                     .relative()
                                     .max_w(px(560.0))
@@ -1171,7 +1323,7 @@ impl Render for MediaView {
                         }),
                 )
             })
-            .child(
+            .when(!hide_controls, |el| el.child(
                 div()
                     .h(px(30.0))
                     .px_4()
@@ -1187,7 +1339,7 @@ impl Render for MediaView {
                                 rgba(0xFFFFFF7A)
                             })
                             .truncate()
-                            .child(self.status.clone()),
+                            .child(if instrumental_gap { "Instrumental".to_owned() } else { self.status.clone() }),
                     )
                     .child(
                         div()
@@ -1198,17 +1350,7 @@ impl Render for MediaView {
                                 None => clock(position),
                             }),
                     ),
-            )
-            .when_some(duration.filter(|d| *d > 0), |el, duration| {
-                let progress = (position as f32 / duration as f32).clamp(0.0, 1.0);
-                el.child(
-                    div()
-                        .h(px(2.5))
-                        .w_full()
-                        .bg(rgba(0xFFFFFF18))
-                        .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT_GREEN))),
-                )
-            })
+            ))
             .when(popover_open, |el| {
                 el.child(
                     div()
@@ -1220,10 +1362,41 @@ impl Render for MediaView {
                             cx.listener(|this, _, _, cx| {
                                 this.source_open = false;
                                 this.settings_open = false;
+                                this.study_open = false;
+                                this.study_select = false;
                                 cx.notify();
                             }),
                         ),
                 )
+            })
+            .when(self.study_open, |el| {
+                let mut panel = div().id("study-panel").occlude().absolute().top(px(48.0)).right(px(16.0)).w(px(320.0)).max_h(px(280.0)).overflow_y_scroll().p_4().rounded(px(10.0)).bg(rgb(BG_PANEL)).flex().flex_col().gap_2().child(group_title("Study list"));
+                if self.study_items.is_empty() { panel = panel.child("No saved entries yet."); }
+                for item in self.study_items.iter().rev() {
+                    let context = item.contexts.last().map(|c| format!("{} · {}\n{}", c.title, c.artist, c.line)).unwrap_or_default();
+                    panel = panel.child(div().flex().flex_col().gap_1().p_2().bg(rgb(BG_PILL)).rounded(px(6.0)).child(format!("{}  {}", item.text, item.reading)).child(div().text_size(px(12.0)).text_color(rgb(TEXT_SECONDARY)).child(context)));
+                }
+                el.child(panel)
+            })
+            .when(self.study_select, |el| {
+                let context = self.study_context.clone();
+                let mut panel = div().id("study-select").occlude().absolute().top(px(48.0)).right(px(16.0)).w(px(320.0)).max_h(px(280.0)).overflow_y_scroll().p_4().rounded(px(10.0)).bg(rgb(BG_PANEL)).flex().flex_col().gap_2().child(group_title("Select a word"));
+                for (i, token) in self.study_tokens.iter().enumerate() {
+                    if !japanese::has_japanese(&token.surface) { continue; }
+                    let Some(context) = context.clone() else { continue; };
+                    let text = token.surface.clone();
+                    let reading = token.hiragana.clone();
+                    let context = context.clone();
+                    panel = panel.child(interactive_row(("study-token", i), false, cx, move |this, _, cx| {
+                        this.status = match crate::study::save_entry(text.clone(), reading.clone(), "word", context.clone()) {
+                            Ok(()) => "Saved to study list".into(),
+                            Err(error) => format!("Failed to save: {error}"),
+                        };
+                        this.study_select = false;
+                        cx.notify();
+                    }).child(format!("{}  {}", token.surface, token.hiragana)));
+                }
+                el.child(panel)
             })
             .when(self.source_open, |el| {
                 let mut panel = div()
@@ -1284,6 +1457,12 @@ impl Render for MediaView {
                 let bg_pct = (bg_opacity * 100.0).round() as i32;
                 let card_pct = (card_opacity * 100.0).round() as i32;
                 let lyric_style = self.settings.lyric_style;
+                let cache_count = self.cache.len();
+                let clear_cache_label = if cache_count > 0 {
+                    format!("Clear cache ({cache_count})")
+                } else {
+                    "Clear cache".into()
+                };
                 el.child(
                     div()
                         .id("settings-popover")
@@ -1342,6 +1521,13 @@ impl Render for MediaView {
                                                 |this, _, cx| this.toggle_karaoke_animation(cx),
                                             )
                                             .child("Animation"),
+                                        )
+                                        .child(
+                                            setting_pill("auto-hide", self.settings.auto_hide, cx, |this, _, cx| {
+                                                this.settings.auto_hide = !this.settings.auto_hide;
+                                                this.save_settings();
+                                                cx.notify();
+                                            }).child("Auto hide"),
                                         )
                                         .child(
                                             div()
@@ -1646,6 +1832,15 @@ impl Render for MediaView {
                                                 |this, _, cx| this.reload_current_lyrics(cx),
                                             )
                                             .child("Reload"),
+                                        )
+                                        .child(
+                                            setting_pill(
+                                                "clear-cache",
+                                                false,
+                                                cx,
+                                                |this, _, cx| this.clear_all_cache(cx),
+                                            )
+                                            .child(clear_cache_label),
                                         ),
                                 ),
                         ),

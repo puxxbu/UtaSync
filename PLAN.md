@@ -127,3 +127,34 @@ Aktifkan adaptor tambahan setelah akses dan hasilnya terverifikasi. Di antara pe
 - Mode caption transparan dan opsional click-through, sesudah semat jendela serta perilaku multi-monitor tervalidasi.
 - Terjemahan Bahasa Indonesia atau Inggris sebagai lapisan opsional bila ada sumber terjemahan. Sinkron kata atau suku kata dapat ditambahkan bila sumber punya timing yang sesuai.
 - Integrasi browser opsional jika hasil uji menunjukkan celah penting pada identitas tab, judul YouTube, atau timeline. Dukungan OS lain memakai adaptor media masing-masing jika dibutuhkan.
+- Daftar belajar kanji dan kosakata dimulai dengan penyimpanan lokal. [Rencana daftar belajar dan Yomitan](#rencana-daftar-belajar-dan-yomitan)
+
+## Rencana daftar belajar dan Yomitan
+
+Pengguna menyimpan kata atau satu kanji yang mereka temukan saat mendengarkan lagu, lalu membukanya kembali untuk belajar. Tahap 1 dan 2 membentuk versi lokal yang bisa dipakai dengan browser tertutup. Tahap 3 menghubungkan daftar tersebut ke Yomitan lewat clipboard. Tahap 4 opsional jika pengguna ingin melihat definisi langsung di Media Presence.
+
+### 1. Simpan pilihan dari lirik secara lokal
+
+1. Tambahkan menu **Save for study** pada token Jepang di area lirik GPUI. Untuk kata berkanji, pengguna dapat menyimpan kata utuh atau memilih satu kanji dari kata tersebut. Gunakan token asli untuk aksi simpan agar hasilnya konsisten di mode romaji per kata dan per suku kata. Sediakan akses lewat menu keyboard.
+2. Saat menu dibuka, ambil salinan token, baris lirik, dan metadata lagu agar pergantian baris atau lagu tidak mengubah pilihan yang akan disimpan. Simpan tulisan asli, jenis entri, bacaan jika tersedia, judul dan artis, cuplikan baris lirik, timestamp baris jika tersedia, serta tanggal simpan. Untuk satu kanji, tampilkan bacaan kata asal sebagai konteks agar pengguna bisa membedakannya dari bacaan kanji yang berdiri sendiri.
+3. Simpan daftar ke berkas JSON tersendiri di direktori data Media Presence. Gunakan pola tulis atomik dari penyimpanan pengaturan. Penyimpanan ulang entri yang sama menambah konteks lagu jika berbeda. Untuk kata, gunakan tulisan dan bacaan yang tersedia sebagai dasar pencocokan agar kata dengan bacaan berbeda bisa tetap terpisah. Beri umpan balik **Saved** atau pesan kegagalan tulis.
+
+**Selesai ketika** pengguna dapat menyimpan kata atau kanji tanpa koneksi, berpindah lagu saat menu terbuka, lalu membuka ulang app dan tetap mendapatkan entri beserta konteks yang benar.
+
+### 2. Tampilkan daftar belajar di Media Presence
+
+1. Tambahkan **Study list** di menu pengaturan. Tampilkan simpanan terbaru, pencarian berdasarkan tulisan atau bacaan, dan filter **Words** serta **Kanji**. Di detail entri, tampilkan baris lirik, lagu, artis, timestamp, dan catatan pribadi yang bisa diedit.
+2. Sediakan **Copy term**, **Copy line**, dan penghapusan entri. Tambahkan ekspor TSV UTF-8 untuk entri yang dipilih agar pengguna bisa membawa tulisan, bacaan, catatan, dan konteks lagu ke Anki. [Impor teks di Anki](https://docs.ankiweb.net/importing/text-files.html)
+
+**Selesai ketika** pengguna dapat menemukan, membuka, mengedit catatan, dan menyalin simpanan secara offline. Pastikan aksara Jepang serta catatan multibaris tetap terbaca pada hasil ekspor.
+
+### 3. Tambahkan lookup Yomitan dan kartu Anki
+
+1. Tambahkan **Look up in Yomitan** pada entri tersimpan untuk menyalin tulisan yang dipilih. Pengguna dengan pemantauan clipboard Yomitan aktif akan mendapat hasil pencarian di browser yang sedang berjalan. Sediakan petunjuk singkat untuk membuka halaman Search Yomitan dan menempel teks secara manual. [Dukungan clipboard Yomitan](https://yomitan.wiki/privacy/)
+2. Pengguna memilih definisi dan membuat kartu kosakata atau kanji melalui integrasi Yomitan dan AnkiConnect. Tambahkan **Copy terms** untuk menyalin satu entri per baris bagi pengguna fitur batch Yomitan yang masih eksperimental. Untuk kartu yang perlu membawa konteks lagu, sediakan pilihan **Copy line** atau ekspor TSV dari tahap 2. [Yomitan dan Anki](https://yomitan.wiki/anki/)
+
+**Selesai ketika** satu kata dan satu kanji dari daftar lokal berhasil dicari di Yomitan dan dijadikan kartu Anki. Uji juga saat ekstensi, pemantauan clipboard, atau Anki belum aktif agar aksi di Media Presence tetap jelas.
+
+### 4. Evaluasi definisi langsung di jendela GPUI
+
+Uji endpoint lokal `/termEntries` dan `/kanjiEntries` dengan kamus yang terpasang di Yomitan. Jika alurnya layak dipakai, tampilkan definisi di detail entri setelah pengguna meminta pencarian. Jalur ini memerlukan komponen tambahan serta pengaktifan Yomitan API. Daftar lokal tetap dapat dibuka saat API atau browser sedang tidak berjalan. [Yomitan API](https://github.com/yomidevs/yomitan-api#api-paths)

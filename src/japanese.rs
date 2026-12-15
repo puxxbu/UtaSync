@@ -324,6 +324,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compound_kanji_remains_a_single_word() {
+        let tokens = annotate("午前に会う");
+        assert!(tokens.iter().any(|token| token.surface == "午前" && token.hiragana == "ごぜん"));
+    }
+
+    #[test]
     fn furigana_and_word_tokens_separate_each_script() {
         let line = "あんたは酔っ払うと";
         let tokens = annotate(line);
