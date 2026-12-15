@@ -1,1 +1,11 @@
 /target/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+/settings.json
+/study.json
+/lyrics_cache.json

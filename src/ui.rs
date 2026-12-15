@@ -102,7 +102,7 @@ pub struct MediaView {
     pointer_inside: bool,
     pointer_left_at: Option<Instant>,
     border_hidden: Option<bool>,
-    original_resize: Option<bool>,
+    original_style: Option<isize>,
 }
 
 impl MediaView {
@@ -210,7 +210,7 @@ impl MediaView {
             pointer_inside: false,
             pointer_left_at: Some(Instant::now()),
             border_hidden: None,
-            original_resize: None,
+            original_style: None,
         }
     }
 
@@ -954,7 +954,9 @@ impl Render for MediaView {
         let hide_controls = self.settings.auto_hide && !self.pointer_inside && !popover_open
             && self.pointer_left_at.is_some_and(|left| left.elapsed() >= Duration::from_secs(2));
         if self.border_hidden != Some(hide_controls) {
-            if let Err(error) = crate::window::set_border_hidden(window, hide_controls, &mut self.original_resize) {
+            if let Err(error) =
+                crate::window::set_border_hidden(window, hide_controls, &mut self.original_style)
+            {
                 eprintln!("Could not update window border: {error}");
             }
             self.border_hidden = Some(hide_controls);
