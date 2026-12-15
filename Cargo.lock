@@ -3100,6 +3100,7 @@ name = "media-presence"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "lindera",
